@@ -1,0 +1,14 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/*.exe
+src-tauri/binaries/*.zip
+src-tauri/binaries/*.tar.*
+*.db
+*.db-wal
+*.db-shm
+*.log
+__pycache__/
+.DS_Store
+Thumbs.db
