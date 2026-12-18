@@ -1,0 +1,62 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NOVA Video Downloader",
+  "version": "1.0.1",
+  "identifier": "com.nova.videodownloader",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "NOVA Video Downloader",
+        "width": 460,
+        "height": 680,
+        "minWidth": 380,
+        "minHeight": 560,
+        "resizable": true,
+        "decorations": false,
+        "center": true,
+        "visible": true,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: blob: https:; media-src 'self' https:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "resources": ["binaries/*"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "category": "Video",
+    "publisher": "NOVA Video Downloader",
+    "copyright": "Copyright (c) 2026 NOVA Video Downloader Contributors",
+    "licenseFile": "../LICENSE",
+    "shortDescription": "Fast, light video downloader",
+    "longDescription": "NOVA Video Downloader is a lightweight professional video downloader built with Rust and Tauri 2. It analyzes links, shows the real available qualities, downloads with resume support, and merges video+audio with FFmpeg.",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "languages": ["English", "Arabic", "French"],
+        "displayLanguageSelector": true,
+        "installMode": "currentUser",
+        "compression": "lzma",
+        "template": null
+      }
+    }
+  }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "nova-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core logic of NOVA Video Downloader: security, formats, yt-dlp JSON parsing, SQLite storage, settings, and the native HTTP download engine"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+rusqlite.workspace = true
+fs2.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+tempfile = "3.14"

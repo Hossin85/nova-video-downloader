@@ -1,0 +1,210 @@
+//! Runs the yt-dlp process safely: argument-vector spawning (no shell),
+//! line-based progress parsing, cooperative cancellation and error capture.
+
+use std::path::Path;
+use std::time::Duration;
+
+use nova_core::progress::{parse_phase, parse_ytdlp_final_file, parse_ytdlp_progress, Phase, ProgressSample};
+use nova_core::{NovaError, Result};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+
+/// Stream of updates from the running engine.
+#[derive(Debug, Clone)]
+pub enum YtUpdate {
+    Progress(ProgressSample),
+    Phase(Phase),
+}
+
+pub struct YtOutcome {
+    pub final_path: Option<std::path::PathBuf>,
+}
+
+/// Spawn yt-dlp with `args` and drive it until completion, cancellation or
+/// failure. The URL is inside `args` as a single argument — it never touches
+/// a shell.
+pub async fn run_ytdlp(
+    engine: &Path,
+    args: &[String],
+    token: nova_core::downloader::CancelToken,
+    mut on_update: impl FnMut(YtUpdate) + Send,
+) -> Result<YtOutcome> {
+    use std::process::Stdio;
+
+    let mut child = Command::new(engine)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                NovaError::EngineMissing(engine.display().to_string())
+            } else {
+                NovaError::Engine(format!("spawn: {e}"))
+            }
+        })?;
+
+    let stdout = child.stdout.take().ok_or_else(|| NovaError::Engine("no stdout".into()))?;
+    let stderr = child.stderr.take().ok_or_else(|| NovaError::Engine("no stderr".into()))?;
+
+    // Collect the tail of stderr for error reporting (secrets scrubbed later).
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut line = String::new();
+        loop {
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let l = line.trim_end().to_string();
+                    line.clear();
+                    if !l.is_empty() {
+                        if tail.len() >= 40 {
+                            tail.pop_front();
+                        }
+                        tail.push_back(l);
+                    }
+                }
+            }
+        }
+        tail
+    });
+
+    let mut reader = BufReader::new(stdout).lines();
+    let mut final_path: Option<std::path::PathBuf> = None;
+    let mut cancelled = false;
+
+    loop {
+        tokio::select! {
+            _ = token.cancelled() => {
+                cancelled = true;
+                // kill_on_drop handles the child when we drop it, but be
+                // explicit so yt-dlp sees termination immediately.
+                let _ = child.kill().await;
+                break;
+            }
+            line = reader.next_line() => {
+                match line {
+                    Ok(None) => break,
+                    Ok(Some(l)) => {
+                        if let Some(s) = parse_ytdlp_progress(&l) {
+                            on_update(YtUpdate::Progress(s));
+                        } else if let Some(p) = parse_phase(&l) {
+                            on_update(YtUpdate::Phase(p));
+                        } else if let Some(f) = parse_ytdlp_final_file(&l) {
+                            final_path = Some(std::path::PathBuf::from(f));
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    let _ = child.wait().await;
+    let tail: Vec<String> = stderr_task
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    if cancelled {
+        return Err(NovaError::Cancelled);
+    }
+
+    // wait() already returned; get the exit status we observed. When the
+    // stream ended cleanly the process exited — re-check via `id()` being
+    // gone is unnecessary; treat any stderr "ERROR:" as failure.
+    if let Some(err_line) = tail.iter().rev().find(|l| l.contains("ERROR:")) {
+        let msg = err_line
+            .trim_start_matches("ERROR:")
+            .trim()
+            .to_string();
+        return Err(nova_core::error::map_engine_error(&msg));
+    }
+
+    if final_path.is_none() {
+        // Fallback: yt-dlp printed the file path in the last log lines
+        // ("has already been downloaded" / "Destination:" patterns).
+        final_path = tail
+            .iter()
+            .rev()
+            .find_map(|l| l.strip_prefix("[Merger] Merging formats into "))
+            .map(|s| s.trim_matches('"').to_string())
+            .map(std::path::PathBuf::from);
+    }
+
+    Ok(YtOutcome { final_path })
+}
+
+/// Run `yt-dlp -J` for analysis with a hard timeout. Returns raw JSON text.
+pub async fn analyze_with_ytdlp(engine: &Path, url: &str, timeout_secs: u64) -> Result<String> {
+    use std::process::Stdio;
+
+    let args: Vec<String> = vec![
+        "-J".into(),
+        "--no-playlist".into(),
+        "--no-warnings".into(),
+        "--ignore-config".into(),
+        "--no-color".into(),
+        "--socket-timeout".into(),
+        "30".into(),
+        url.to_string(),
+    ];
+
+    let mut child = Command::new(engine)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| NovaError::EngineMissing(format!("{}: {e}", engine.display())))?;
+
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut buf)
+            .await
+            .map(|_| buf)
+            .map_err(|e| NovaError::Io(e))
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut buf)
+            .await
+            .map(|_| buf)
+            .map_err(|e| NovaError::Io(e))
+    });
+
+    let timeout = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        let out = out_task
+            .await
+            .map_err(|e| NovaError::Other(format!("join: {e}")))??;
+        let _err = err_task
+            .await
+            .map_err(|e| NovaError::Other(format!("join: {e}")))??;
+        let _ = child.wait().await;
+        Ok::<_, NovaError>(out)
+    })
+    .await;
+
+    match timeout {
+        Err(_) => {
+            let _ = child.kill().await;
+            Err(NovaError::Engine("analysis timed out".into()))
+        }
+        Ok(Err(e)) => Err(e),
+        Ok(Ok(bytes)) => {
+            if bytes.is_empty() {
+                Err(NovaError::UnsupportedUrl)
+            } else {
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            }
+        }
+    }
+}

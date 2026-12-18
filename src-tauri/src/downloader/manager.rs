@@ -1,0 +1,900 @@
+//! The download manager: queue scheduling, job lifecycle (pause / resume /
+//! cancel / retry), filename-conflict resolution and engine dispatch.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::oneshot;
+
+use nova_core::database::kv::KvStore;
+use nova_core::database::repo::{self, DownloadRecord, DownloadStatus};
+use nova_core::database::Db;
+use nova_core::downloader::args::{build_ytdlp_args, SubtitleMode, YtDlpPlan};
+use nova_core::downloader::{run_http_download, CancelToken, HttpDownloadSpec, RateLimiter};
+use nova_core::security::filename;
+use nova_core::settings::Settings;
+
+use crate::downloader::ytdlp::{run_ytdlp, YtUpdate};
+use crate::paths::AppPaths;
+use crate::system::engines;
+
+/// Event channel pushed to the frontend on `nova://dl`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum DlEvent {
+    State {
+        id: String,
+        status: DownloadStatus,
+        error: Option<String>,
+        error_code: Option<String>,
+    },
+    Progress {
+        id: String,
+        percent: f64,
+        downloaded: u64,
+        total: Option<u64>,
+        speed_bps: Option<f64>,
+        eta_secs: Option<u64>,
+    },
+    Conflict {
+        id: String,
+        new_path: String,
+        existing_path: String,
+    },
+}
+
+/// User's answer to a filename conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Rename,
+    Overwrite,
+    Skip,
+}
+
+/// Latest progress snapshot per job (for UI rehydration).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveProgress {
+    pub percent: f64,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub speed_bps: Option<f64>,
+    pub eta_secs: Option<u64>,
+}
+
+pub struct JobHandle {
+    pub id: String,
+    pub token: CancelToken,
+    pub running: AtomicBool,
+    pub conflict_tx: Mutex<Option<oneshot::Sender<ConflictChoice>>>,
+}
+
+pub struct DownloadManager {
+    app: AppHandle,
+    db: Arc<Db>,
+    settings: Arc<RwLock<Settings>>,
+    paths: Arc<AppPaths>,
+    self_weak: Weak<DownloadManager>,
+    jobs: Mutex<HashMap<String, Arc<JobHandle>>>,
+    live: Mutex<HashMap<String, LiveProgress>>,
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+    queue_paused: AtomicBool,
+    queue_counter: AtomicI64,
+}
+
+/// Throttle DB progress writes to one update every ~2 seconds.
+struct DbThrottle {
+    last: Instant,
+}
+
+impl DbThrottle {
+    fn new() -> Self {
+        Self { last: Instant::now() - Duration::from_secs(10) }
+    }
+    fn due(&mut self) -> bool {
+        if self.last.elapsed() >= Duration::from_secs(2) {
+            self.last = Instant::now();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl DownloadManager {
+    pub fn new(
+        app: AppHandle,
+        db: Arc<Db>,
+        settings: Arc<RwLock<Settings>>,
+        paths: Arc<AppPaths>,
+    ) -> Arc<Self> {
+        let max_active = settings.read().unwrap().max_concurrent_downloads as usize;
+        Arc::new_cyclic(|weak| Self {
+            app,
+            db,
+            settings,
+            paths,
+            self_weak: weak.clone(),
+            jobs: Mutex::new(HashMap::new()),
+            live: Mutex::new(HashMap::new()),
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(max_active),
+            queue_paused: AtomicBool::new(false),
+            queue_counter: AtomicI64::new(0),
+        })
+    }
+
+    fn upgrade(&self) -> Option<Arc<Self>> {
+        self.self_weak.upgrade()
+    }
+
+    pub fn settings_snapshot(&self) -> Settings {
+        self.settings.read().unwrap().clone()
+    }
+
+    pub fn set_max_active(&self, n: u32) {
+        self.max_active.store(n as usize, Ordering::Relaxed);
+        self.tick();
+    }
+
+    pub fn is_queue_paused(&self) -> bool {
+        self.queue_paused.load(Ordering::Relaxed)
+    }
+
+    fn emit(&self, ev: DlEvent) {
+        let _ = self.app.emit("nova://dl", &ev);
+    }
+
+    /// Update lifecycle status in the DB and push a State event.
+    pub fn set_status(
+        &self,
+        id: &str,
+        status: DownloadStatus,
+        error: Option<&str>,
+        code: Option<&str>,
+    ) {
+        {
+            let conn = self.db.conn();
+            if let Err(e) = repo::update_status(&conn, id, status, error, code) {
+                tracing::error!("db update_status: {e}");
+            }
+        }
+        if matches!(
+            status,
+            DownloadStatus::Completed | DownloadStatus::Failed | DownloadStatus::Cancelled
+        ) {
+            self.live.lock().unwrap().remove(id);
+        }
+        self.emit(DlEvent::State {
+            id: id.to_string(),
+            status,
+            error: error.map(|e| nova_core::utils::scrub_secrets(e)),
+            error_code: code.map(String::from),
+        });
+    }
+
+    pub fn get_live(&self, id: &str) -> Option<LiveProgress> {
+        self.live.lock().unwrap().get(id).cloned()
+    }
+
+    fn store_live(&self, id: &str, lp: LiveProgress) {
+        self.live.lock().unwrap().insert(id.to_string(), lp);
+    }
+
+    // ── queue ────────────────────────────────────────────────────────────
+
+    /// Put a record into the queue (or back into it) and try to start it.
+    pub fn enqueue(&self, id: &str) {
+        let pos = self.queue_counter.fetch_add(1, Ordering::Relaxed);
+        {
+            let conn = self.db.conn();
+            let _ = repo::update_queue_pos(&conn, id, pos, 0);
+        }
+        self.set_status(id, DownloadStatus::Queued, None, None);
+        self.tick();
+    }
+
+    /// Start queued downloads while slots are free.
+    pub fn tick(&self) {
+        if self.queue_paused.load(Ordering::Relaxed) {
+            return;
+        }
+        loop {
+            if self.active.load(Ordering::Relaxed) >= self.max_active.load(Ordering::Relaxed) {
+                return;
+            }
+            let next = {
+                let conn = self.db.conn();
+                conn.query_row(
+                    "SELECT id FROM downloads WHERE status='queued' \
+                     ORDER BY priority DESC, queue_pos ASC LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+            };
+            let Some(id) = next else { return };
+            if !self.start_job(&id) {
+                return;
+            }
+        }
+    }
+
+    fn start_job(&self, id: &str) -> bool {
+        {
+            let mut jobs = self.jobs.lock().unwrap();
+            if let Some(existing) = jobs.get(id) {
+                if existing.running.load(Ordering::Relaxed) {
+                    return false; // already running; stop ticking to avoid a loop
+                }
+            }
+            let job = Arc::new(JobHandle {
+                id: id.to_string(),
+                token: CancelToken::new(),
+                running: AtomicBool::new(true),
+                conflict_tx: Mutex::new(None),
+            });
+            jobs.insert(id.to_string(), job);
+        }
+
+        self.active.fetch_add(1, Ordering::Relaxed);
+        self.set_status(id, DownloadStatus::Downloading, None, None);
+
+        let mgr = self.upgrade();
+        let id = id.to_string();
+        tauri::async_runtime::spawn(async move {
+            if let Some(mgr) = mgr {
+                mgr.runner(id).await;
+            }
+        });
+        true
+    }
+
+    fn finish_job(&self, id: &str) {
+        if let Some(job) = self.jobs.lock().unwrap().remove(id) {
+            job.running.store(false, Ordering::Relaxed);
+        }
+        if self.active.load(Ordering::Relaxed) > 0 {
+            self.active.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.tick();
+    }
+
+    // ── user actions ─────────────────────────────────────────────────────
+
+    pub fn pause(&self, id: &str) -> bool {
+        if let Some(job) = self.jobs.lock().unwrap().get(id).cloned() {
+            if job.running.load(Ordering::Relaxed) {
+                self.set_status(id, DownloadStatus::Paused, None, None);
+                job.token.cancel();
+                return true;
+            }
+        }
+        if let Ok(Some(r)) = repo::get_download(&self.db.conn(), id) {
+            if matches!(
+                r.status,
+                DownloadStatus::Queued | DownloadStatus::Conflict
+            ) {
+                self.set_status(id, DownloadStatus::Paused, None, None);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn resume(&self, id: &str) -> bool {
+        if let Ok(Some(r)) = repo::get_download(&self.db.conn(), id) {
+            if matches!(r.status, DownloadStatus::Paused) {
+                self.enqueue(id);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn cancel(&self, id: &str) -> bool {
+        let running = self
+            .jobs
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|j| j.running.load(Ordering::Relaxed))
+            .unwrap_or(false);
+        if running {
+            self.set_status(id, DownloadStatus::Cancelled, None, None);
+            if let Some(job) = self.jobs.lock().unwrap().get(id).cloned() {
+                job.token.cancel();
+            }
+            return true;
+        }
+        if let Ok(Some(r)) = repo::get_download(&self.db.conn(), id) {
+            if matches!(
+                r.status,
+                DownloadStatus::Queued | DownloadStatus::Paused | DownloadStatus::Conflict
+            ) {
+                self.set_status(id, DownloadStatus::Cancelled, None, None);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn retry(&self, id: &str) -> bool {
+        if let Ok(Some(r)) = repo::get_download(&self.db.conn(), id) {
+            if matches!(r.status, DownloadStatus::Failed | DownloadStatus::Cancelled) {
+                self.enqueue(id);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remove the record (and optionally the file). Running jobs are stopped
+    /// and their partial data deleted.
+    pub fn remove(&self, id: &str, delete_file: bool) -> bool {
+        let record = repo::get_download(&self.db.conn(), id).ok().flatten();
+        self.cancel(id);
+        let _ = repo::delete_download(&self.db.conn(), id);
+        self.live.lock().unwrap().remove(id);
+        self.jobs.lock().unwrap().remove(id);
+
+        if let Some(r) = record {
+            cleanup_partial(&r);
+            if delete_file {
+                if let Some(p) = r.out_path.as_ref() {
+                    let _ = std::fs::remove_file(p);
+                }
+                if let Some(t) = r.temp_dir.as_ref() {
+                    let _ = std::fs::remove_dir_all(t);
+                }
+            }
+        }
+        self.tick();
+        true
+    }
+
+    pub fn resolve_conflict(&self, id: &str, choice: ConflictChoice) -> bool {
+        let tx = {
+            let jobs = self.jobs.lock().unwrap();
+            jobs.get(id).and_then(|j| j.conflict_tx.lock().unwrap().take())
+        };
+        match tx {
+            Some(tx) => tx.send(choice).is_ok(),
+            None => false,
+        }
+    }
+
+    // ── bulk queue ops ───────────────────────────────────────────────────
+
+    pub fn pause_queue(&self) {
+        self.queue_paused.store(true, Ordering::Relaxed);
+    }
+
+    pub fn resume_queue(&self) {
+        self.queue_paused.store(false, Ordering::Relaxed);
+        self.tick();
+    }
+
+    pub fn cancel_all(&self) {
+        let queued: Vec<String> = {
+            let conn = self.db.conn();
+            let mut stmt = match conn.prepare("SELECT id FROM downloads WHERE status='queued'") {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0));
+            match rows {
+                Ok(rows) => rows.filter_map(Result::ok).collect(),
+                Err(_) => return,
+            }
+        };
+        for id in queued {
+            self.set_status(&id, DownloadStatus::Cancelled, None, None);
+        }
+        let running: Vec<String> = self.jobs.lock().unwrap().keys().cloned().collect();
+        for id in running {
+            self.set_status(&id, DownloadStatus::Cancelled, None, None);
+            if let Some(job) = self.jobs.lock().unwrap().get(&id).cloned() {
+                job.token.cancel();
+            }
+        }
+    }
+
+    pub fn move_in_queue(&self, id: &str, up: bool) -> bool {
+        let conn = self.db.conn();
+        let ordered: Vec<(String, i64, i64)> = {
+            let mut stmt = match conn.prepare(
+                "SELECT id, queue_pos, priority FROM downloads WHERE status='queued' \
+                 ORDER BY priority DESC, queue_pos ASC",
+            ) {
+                Ok(s) => s,
+                Err(_) => return false,
+            };
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+            match rows {
+                Ok(rows) => rows.filter_map(Result::ok).collect(),
+                Err(_) => return false,
+            }
+        };
+        let Some(idx) = ordered.iter().position(|(x, _, _)| x == id) else {
+            return false;
+        };
+        let target = if up { idx.checked_sub(1) } else { Some(idx + 1) };
+        let Some(t) = target else { return false };
+        if t >= ordered.len() {
+            return false;
+        }
+        let (a_id, a_pos, a_pri) = &ordered[idx];
+        let (b_id, b_pos, b_pri) = &ordered[t];
+        let _ = repo::update_queue_pos(&conn, a_id, *b_pos, *a_pri);
+        let _ = repo::update_queue_pos(&conn, b_id, *a_pos, *b_pri);
+        true
+    }
+
+    // ── startup restore & shutdown ───────────────────────────────────────
+
+    /// Restore records left in-flight by a previous session.
+    pub fn restore_on_startup(&self) -> usize {
+        let records = repo::active_status_records(&self.db.conn()).unwrap_or_default();
+        let resume = self.settings_snapshot().resume_on_start;
+        let mut restored = 0;
+        for r in records {
+            if resume && r.status != DownloadStatus::Conflict {
+                self.enqueue(&r.id);
+                restored += 1;
+            } else {
+                self.set_status(&r.id, DownloadStatus::Paused, None, None);
+            }
+        }
+        if restored > 0 {
+            tracing::info!("restored {restored} download(s) from the previous session");
+        }
+        restored
+    }
+
+    /// Pause everything on app shutdown, keeping partial files for resume.
+    pub fn pause_all_for_shutdown(&self) {
+        let running: Vec<(String, Arc<JobHandle>)> = self
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, j)| j.running.load(Ordering::Relaxed))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (id, job) in running {
+            self.set_status(&id, DownloadStatus::Paused, None, None);
+            job.token.cancel();
+        }
+    }
+
+    // ── the job runner ───────────────────────────────────────────────────
+
+    async fn runner(self: Arc<Self>, id: String) {
+        let job = match self.jobs.lock().unwrap().get(&id).cloned() {
+            Some(j) => j,
+            None => {
+                self.finish_job(&id);
+                return;
+            }
+        };
+        let record = match repo::get_download(&self.db.conn(), &id) {
+            Ok(Some(r)) => r,
+            _ => {
+                self.finish_job(&id);
+                return;
+            }
+        };
+        let settings = self.settings_snapshot();
+
+        tracing::info!("job {id}: starting engine={}", record.engine);
+
+        // 1. destination + conflict policy
+        let dest = match self.prepare_destination(&record, &settings, &job).await {
+            DestOutcome::Planned(plan) => plan,
+            DestOutcome::WaitConflict(plan, rx) => {
+                tokio::select! {
+                    _ = job.token.cancelled() => {
+                        self.set_status(&id, DownloadStatus::Cancelled, None, None);
+                        self.finish_job(&id);
+                        return;
+                    }
+                    choice = rx => {
+                        match choice {
+                            Ok(ConflictChoice::Overwrite) => {
+                                let _ = std::fs::remove_file(&plan.dest);
+                                plan
+                            }
+                            Ok(ConflictChoice::Rename) => {
+                                let unique = filename::ensure_unique(&plan.dest);
+                                let stem = unique
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "video".into());
+                                DestPlan {
+                                    out_dir: plan.out_dir,
+                                    dest: unique,
+                                    stem: plan.out_dir.join(stem),
+                                }
+                            }
+                            _ => {
+                                self.set_status(&id, DownloadStatus::Cancelled, None, None);
+                                self.finish_job(&id);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            DestOutcome::Skipped(reason) => {
+                self.set_status(&id, DownloadStatus::Failed, Some(&reason), Some("duplicate"));
+                self.finish_job(&id);
+                return;
+            }
+            DestOutcome::Cancelled => {
+                self.set_status(&id, DownloadStatus::Cancelled, None, None);
+                self.finish_job(&id);
+                return;
+            }
+        };
+
+        // 2. run the engine
+        let result = if record.engine == "native" {
+            match self.run_native(&record, &dest, &job, &settings).await {
+                Ok(outcome) => Ok(outcome),
+                Err(e) => {
+                    // A stale / expired direct URL is re-extracted by yt-dlp.
+                    tracing::warn!(
+                        "job {id}: native engine failed ({}), falling back to yt-dlp",
+                        e.code()
+                    );
+                    self.run_ytdlp(&record, &dest, &job, &settings).await
+                }
+            }
+        } else {
+            self.run_ytdlp(&record, &dest, &job, &settings).await
+        };
+
+        // 3. finalize
+        match result {
+            Ok(outcome) => {
+                let final_path = outcome.final_path.display().to_string();
+                {
+                    let conn = self.db.conn();
+                    let _ = repo::update_outcome(&conn, &id, &final_path, outcome.total_bytes);
+                }
+                tracing::info!("job {id}: completed → {final_path}");
+                self.set_status(&id, DownloadStatus::Completed, None, None);
+            }
+            Err(e) if matches!(e, nova_core::NovaError::Cancelled) => {
+                // Was the user pausing or cancelling? The status was written
+                // before the token fired.
+                let status = repo::get_download(&self.db.conn(), &id)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.status)
+                    .unwrap_or(DownloadStatus::Cancelled);
+                if status == DownloadStatus::Paused {
+                    tracing::info!("job {id}: paused, partial data kept");
+                } else {
+                    if !self.settings_snapshot().keep_temp_on_cancel {
+                        cleanup_partial(&record);
+                    }
+                    self.set_status(&id, DownloadStatus::Cancelled, None, None);
+                }
+            }
+            Err(e) => {
+                let msg = nova_core::utils::scrub_secrets(&e.to_string());
+                tracing::error!("job {id}: failed: {msg}");
+                self.set_status(&id, DownloadStatus::Failed, Some(&msg), Some(e.code()));
+            }
+        }
+        self.finish_job(&id);
+    }
+
+    async fn prepare_destination(
+        &self,
+        record: &DownloadRecord,
+        settings: &Settings,
+        job: &Arc<JobHandle>,
+    ) -> DestOutcome {
+        let out_dir = record
+            .out_dir
+            .as_ref()
+            .and_then(|s| if s.trim().is_empty() { None } else { Some(PathBuf::from(s)) })
+            .or_else(|| settings.default_dir.as_ref().map(PathBuf::from))
+            .unwrap_or_else(|| self.paths.data_dir.join("downloads"));
+
+        let out_dir = if settings.use_site_subfolder {
+            match record.source_site.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(site) => match filename::safe_join(&out_dir, site) {
+                    Ok(p) => p,
+                    Err(_) => out_dir,
+                },
+                None => out_dir,
+            }
+        } else {
+            out_dir
+        };
+
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            return DestOutcome::Skipped(format!("cannot create output folder: {e}"));
+        }
+
+        let ext = record
+            .container
+            .as_deref()
+            .filter(|c| !c.is_empty() && *c != "original")
+            .or(record.ext.as_deref())
+            .unwrap_or("mp4");
+
+        let base = match filename::build_download_filename(
+            &record.title,
+            record.quality_label.as_deref().unwrap_or(""),
+            ext,
+        ) {
+            Ok(b) => b,
+            Err(e) => return DestOutcome::Skipped(e.to_string()),
+        };
+
+        let candidate = match filename::safe_join(&out_dir, &base) {
+            Ok(p) => p,
+            Err(e) => return DestOutcome::Skipped(e.to_string()),
+        };
+
+        // The stem (no extension) is what yt-dlp receives in `-o`.
+        let stem = out_dir.join(
+            candidate
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "video".into()),
+        );
+
+        if !candidate.exists() {
+            return DestOutcome::Planned(DestPlan { out_dir, dest: candidate, stem });
+        }
+
+        match settings.duplicate_policy.as_str() {
+            "overwrite" => {
+                let _ = std::fs::remove_file(&candidate);
+                DestOutcome::Planned(DestPlan { out_dir, dest: candidate, stem })
+            }
+            "skip" => {
+                DestOutcome::Skipped(format!("file already exists: {}", candidate.display()))
+            }
+            "ask" => {
+                let (tx, rx) = oneshot::channel();
+                *job.conflict_tx.lock().unwrap() = Some(tx);
+                self.set_status(&record.id, DownloadStatus::Conflict, None, None);
+                self.emit(DlEvent::Conflict {
+                    id: record.id.clone(),
+                    new_path: candidate.display().to_string(),
+                    existing_path: candidate.display().to_string(),
+                });
+                DestOutcome::WaitConflict(DestPlan { out_dir, dest: candidate, stem }, rx)
+            }
+            // "rename" and anything unknown
+            _ => {
+                let unique = filename::ensure_unique(&candidate);
+                let stem = out_dir.join(
+                    unique
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "video".into()),
+                );
+                DestOutcome::Planned(DestPlan { out_dir, dest: unique, stem })
+            }
+        }
+    }
+
+    async fn run_ytdlp(
+        &self,
+        record: &DownloadRecord,
+        dest: &DestPlan,
+        job: &Arc<JobHandle>,
+        settings: &Settings,
+    ) -> Result<EngineOutcome, nova_core::NovaError> {
+        let engine = engines::find_engine(&self.settings_snapshot(), &self.paths, "yt-dlp")
+            .ok_or_else(|| nova_core::NovaError::EngineMissing("yt-dlp".into()))?;
+        let ffmpeg_dir = engines::find_engine(&self.settings_snapshot(), &self.paths, "ffmpeg")
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+
+        let container = record
+            .container
+            .as_deref()
+            .filter(|c| !c.is_empty() && *c != "original")
+            .map(String::from);
+
+        let plan = YtDlpPlan {
+            selector: record
+                .format_selector
+                .clone()
+                .unwrap_or_else(|| "bv*+ba/b".into()),
+            container,
+            needs_merge: record
+                .format_selector
+                .as_deref()
+                .map(|s| s.contains('+'))
+                .unwrap_or(false),
+            subtitle_mode: SubtitleMode::parse(&record.subtitle_mode),
+            subtitle_langs: None,
+            audio_lang: record.audio_lang.clone(),
+            rate_limit_kbps: settings.max_speed_kbps,
+            fragment_concurrency: settings.fragment_concurrency,
+            retries: settings.retries,
+        };
+
+        let args = build_ytdlp_args(&plan, &dest.stem, ffmpeg_dir.as_deref(), &record.webpage_url);
+
+        // Event plumbing: progress → live map + event bus (+ throttled DB).
+        let mgr_id = record.id.clone();
+        let manager = self.upgrade().ok_or_else(|| {
+            nova_core::NovaError::Other("app is shutting down".into())
+        })?;
+        let mut throttle = DbThrottle::new();
+        let db = self.db.clone();
+        let mut on_update = move |update: YtUpdate| {
+            match update {
+                YtUpdate::Progress(s) => {
+                    let lp = LiveProgress {
+                        percent: s.percent,
+                        downloaded: s.downloaded,
+                        total: s.total,
+                        speed_bps: s.speed_bps,
+                        eta_secs: s.eta_secs,
+                    };
+                    manager.store_live(&mgr_id, lp.clone());
+                    manager.emit(DlEvent::Progress {
+                        id: mgr_id.clone(),
+                        percent: s.percent,
+                        downloaded: s.downloaded,
+                        total: s.total,
+                        speed_bps: s.speed_bps,
+                        eta_secs: s.eta_secs,
+                    });
+                    if throttle.due() {
+                        let conn = db.conn();
+                        let _ =
+                            repo::update_progress(&conn, &mgr_id, s.downloaded, s.total, None, None);
+                    }
+                }
+                YtUpdate::Phase(p) => {
+                    let st = match p {
+                        nova_core::progress::Phase::Merging => DownloadStatus::Merging,
+                        nova_core::progress::Phase::Converting => DownloadStatus::Converting,
+                        nova_core::progress::Phase::Downloading => DownloadStatus::Downloading,
+                    };
+                    if !matches!(st, DownloadStatus::Downloading) {
+                        manager.set_status(&mgr_id, st, None, None);
+                    }
+                }
+            }
+        };
+
+        let res = run_ytdlp(&engine, &args, job.token.clone(), &mut on_update).await?;
+
+        let final_path = res.final_path.unwrap_or_else(|| dest.dest.clone());
+        let total = std::fs::metadata(&final_path).map(|m| m.len()).ok();
+        Ok(EngineOutcome { final_path, total_bytes: total })
+    }
+
+    async fn run_native(
+        &self,
+        record: &DownloadRecord,
+        dest: &DestPlan,
+        job: &Arc<JobHandle>,
+        settings: &Settings,
+    ) -> Result<EngineOutcome, nova_core::NovaError> {
+        let url = record
+            .download_url
+            .as_deref()
+            .filter(|u| u.starts_with("http"))
+            .ok_or_else(|| {
+                nova_core::NovaError::Engine("no direct url for native engine".into())
+            })?;
+
+        let spec = HttpDownloadSpec {
+            url: url.to_string(),
+            dest_path: dest.dest.clone(),
+            connections: settings.connections_per_download,
+            limiter: Arc::new(RateLimiter::new(settings.max_speed_kbps as u64 * 1024)),
+            retries: settings.retries,
+        };
+
+        let mgr_id = record.id.clone();
+        let manager = self.upgrade().ok_or_else(|| {
+            nova_core::NovaError::Other("app is shutting down".into())
+        })?;
+        let mut throttle = DbThrottle::new();
+        let db = self.db.clone();
+
+        let res = run_http_download(spec, job.token.clone(), move |p| {
+            let lp = LiveProgress {
+                percent: p
+                    .total
+                    .map(|t| (p.downloaded as f64 / t as f64 * 100.0))
+                    .unwrap_or(0.0),
+                downloaded: p.downloaded,
+                total: p.total,
+                speed_bps: p.speed_bps,
+                eta_secs: p.eta_secs,
+            };
+            manager.store_live(&mgr_id, lp.clone());
+            manager.emit(DlEvent::Progress {
+                id: mgr_id.clone(),
+                percent: lp.percent,
+                downloaded: p.downloaded,
+                total: p.total,
+                speed_bps: p.speed_bps,
+                eta_secs: p.eta_secs,
+            });
+            if throttle.due() {
+                let conn = db.conn();
+                let _ = repo::update_progress(&conn, &mgr_id, p.downloaded, p.total, None, None);
+            }
+        })
+        .await?;
+
+        let total = std::fs::metadata(&res.final_path).map(|m| m.len()).ok();
+        Ok(EngineOutcome { final_path: res.final_path, total_bytes: total })
+    }
+}
+
+struct EngineOutcome {
+    final_path: PathBuf,
+    total_bytes: Option<u64>,
+}
+
+struct DestPlan {
+    out_dir: PathBuf,
+    dest: PathBuf,
+    stem: PathBuf,
+}
+
+enum DestOutcome {
+    Planned(DestPlan),
+    WaitConflict(DestPlan, oneshot::Receiver<ConflictChoice>),
+    Skipped(String),
+    Cancelled,
+}
+
+/// Remove partial artifacts (`*.part`, `*.part*`, `*.meta.json`, `*.ytdl`)
+/// belonging to this record's output stem. Finished files are never touched,
+/// and files of other downloads in the same folder are left alone.
+fn cleanup_partial(record: &DownloadRecord) {
+    // The stem recorded at creation time identifies our own files.
+    let prefix = record
+        .filename
+        .as_deref()
+        .map(Path::new)
+        .and_then(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().to_string());
+    let Some(prefix) = prefix else { return };
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(d) = record.out_dir.as_deref() {
+        dirs.push(PathBuf::from(d));
+    }
+    if let Some(d) = record.temp_dir.as_deref() {
+        dirs.push(PathBuf::from(d));
+    }
+
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let is_partial = name.contains(".part")
+                || name.ends_with(".ytdl")
+                || name.ends_with(".part.meta.json");
+            if is_partial && name.starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}

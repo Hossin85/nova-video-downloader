@@ -137,15 +137,15 @@ npx tauri dev
 
 `npx tauri build --bundles nsis` (وهو ما يفعله السكربت) ينتج تلقائياً:
 
-- **EXE**: `src-tauri\target\release\nova-app.exe` (يُوزَّع باسم "NOVA Video Downloader.exe" داخل الحزم).
-- **مثبت Windows (NSIS)**: `src-tauri\target\release\bundle\nsis\NOVA Video Downloader_1.0.0_x64-setup.exe` — يثبت البرنامج، يثبت WebView2 عند غيابه، ينشئ اختصار سطح المكتب وقائمة ابدأ **بأيقونة الصورة المرفقة**، ويدعم واجهات التثبيت بالعربية والإنجليزية والفرنسية.
+- **EXE**: `target\release\nova-app.exe` (يُوزَّع باسم "NOVA Video Downloader.exe" داخل الحزم).
+- **مثبت Windows (NSIS)**: `target\release\bundle\nsis\NOVA Video Downloader_1.0.1_x64-setup.exe` — يثبت البرنامج، يثبت WebView2 عند غيابه، ينشئ اختصار سطح المكتب وقائمة ابدأ **بأيقونة الصورة المرفقة**، ويدعم واجهات التثبيت بالعربية والإنجليزية والفرنسية.
 
 ## 9. أين أجد ملف EXE؟
 
 | الملف | المسار |
 |---|---|
-| البرنامج (بدون مثبت) | `src-tauri\target\release\nova-app.exe` |
-| المثبت | `src-tauri\target\release\bundle\nsis\*-setup.exe` |
+| البرنامج (بدون مثبت) | `target\release\nova-app.exe` |
+| المثبت | `target\release\bundle\nsis\*-setup.exe` |
 | حزمة التوزيع الجاهزة (مثبت + نسخة Portable) | `Release\` بعد تشغيل `scripts\package_release.ps1` |
 
 ## 10. كيف أشغّل النسخة المحمولة Portable؟
@@ -156,7 +156,7 @@ npx tauri dev
 scripts\package_release.ps1
 ```
 
-ينتج `Release\NOVA-Video-Downloader-1.0.0-Portable.zip` يحوي:
+ينتج `Release\NOVA-Video-Downloader-1.0.1-Portable.zip` يحوي:
 
 ```
 NOVA Video Downloader.exe

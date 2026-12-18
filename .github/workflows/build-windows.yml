@@ -25,6 +25,14 @@ jobs:
         with:
           workspaces: ". -> target"
 
+      # Library safety check (Rust + npm advisories)
+      - name: Audit dependencies
+        shell: pwsh
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
+          npm audit --omit=dev --audit-level=high
+
       - name: Fetch engines (yt-dlp, ffmpeg - official sources)
         shell: pwsh
         run: ./scripts/fetch_engines.ps1

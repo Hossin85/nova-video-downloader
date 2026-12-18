@@ -1,0 +1,54 @@
+/* Design tokens — dark (default) & light themes, NOVA brand palette. */
+
+:root[data-theme="dark"] {
+  --bg: #0c111d;
+  --bg-glow: radial-gradient(1200px 500px at 80% -10%, rgba(56, 189, 248, 0.08), transparent 60%);
+  --surface: #131b2c;
+  --surface-2: #1a2438;
+  --surface-3: #212e47;
+  --border: rgba(148, 163, 184, 0.16);
+  --text: #e9eef8;
+  --text-2: #9aa8c2;
+  --text-3: #6b7a97;
+  --accent: #38bdf8;
+  --accent-2: #6366f1;
+  --grad: linear-gradient(135deg, #38bdf8 0%, #6366f1 100%);
+  --grad-soft: linear-gradient(135deg, rgba(56, 189, 248, 0.16), rgba(99, 102, 241, 0.16));
+  --success: #34d399;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --shadow: 0 10px 34px rgba(2, 6, 18, 0.5);
+  --shadow-sm: 0 4px 14px rgba(2, 6, 18, 0.35);
+  --radius: 14px;
+  --radius-s: 10px;
+}
+
+:root[data-theme="light"] {
+  --bg: #f2f5fb;
+  --bg-glow: radial-gradient(1200px 500px at 80% -10%, rgba(56, 189, 248, 0.14), transparent 60%);
+  --surface: #ffffff;
+  --surface-2: #f4f7fc;
+  --surface-3: #e9eef7;
+  --border: rgba(30, 41, 59, 0.12);
+  --text: #16202f;
+  --text-2: #526179;
+  --text-3: #7c8aa3;
+  --accent: #0ea5e9;
+  --accent-2: #6366f1;
+  --grad: linear-gradient(135deg, #0ea5e9 0%, #6366f1 100%);
+  --grad-soft: linear-gradient(135deg, rgba(14, 165, 233, 0.12), rgba(99, 102, 241, 0.12));
+  --success: #10b981;
+  --warn: #d97706;
+  --danger: #dc2626;
+  --shadow: 0 10px 30px rgba(15, 23, 42, 0.12);
+  --shadow-sm: 0 3px 10px rgba(15, 23, 42, 0.08);
+  --radius: 14px;
+  --radius-s: 10px;
+}
+
+:root.no-anim *,
+:root.no-anim *::before,
+:root.no-anim *::after {
+  animation: none !important;
+  transition: none !important;
+}

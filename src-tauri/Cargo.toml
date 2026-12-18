@@ -1,0 +1,47 @@
+[package]
+name = "nova-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "NOVA Video Downloader — desktop app layer (Tauri 2)"
+default-run = "nova-app"
+
+[lib]
+name = "nova_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+nova-core = { path = "../crates/nova-core" }
+
+tauri = { version = "2", features = [] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rusqlite.workspace = true
+fs2.workspace = true
+zip.workspace = true
+sha2.workspace = true
+futures-util.workspace = true
+
+[features]
+# This feature is used by the Tauri bundler to embed the frontend assets.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
