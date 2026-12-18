@@ -123,7 +123,7 @@ if (-not (Test-Path $qjsPath)) {
         if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)" }
         $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/quickjs-ng/quickjs/releases/latest" -Headers $headers
         Write-Host "  quickjs-ng release $($rel.tag_name); assets: $((($rel.assets | ForEach-Object { $_.name }) -join ', '))" -ForegroundColor DarkGray
-        $cands = $rel.assets | Where-Object { $_.name -match "windows|win" -and $_.name -match "x86_64|x64|amd64" -and $_.name -notmatch "arm|i686|mingw|\.sha|\.sig" }
+        $cands = $rel.assets | Where-Object { $_.name -match "windows" -and $_.name -match "x86_64|x64|amd64" -and $_.name -notmatch "arm|i686|mingw|\.sha|\.sig" }
         $asset = ($cands | Where-Object { $_.name -match "^qjs" } | Select-Object -First 1)
         if (-not $asset) { $asset = $cands | Select-Object -First 1 }
         if ($asset) {
@@ -142,12 +142,14 @@ if (-not (Test-Path $qjsPath)) {
         }
         if (Test-Path $qjsPath) {
             $ver = & $qjsPath --help 2>&1 | Select-Object -First 1
+            if ($LASTEXITCODE -gt 1) { throw "qjs.exe does not run (exit $LASTEXITCODE)" }
             Write-Host "  [OK  ] qjs.exe ready ($ver)" -ForegroundColor Green
         } else {
             Write-Host "  [WARN] qjs.exe not found in quickjs-ng release - YouTube may be slow" -ForegroundColor Yellow
         }
     } catch {
         Write-Host "  [WARN] qjs.exe download failed: $($_.Exception.Message)" -ForegroundColor Yellow
+        if (Test-Path $qjsPath) { Remove-Item $qjsPath -Force -ErrorAction SilentlyContinue }
     }
 } else {
     Write-Host "  [SKIP] qjs.exe already present" -ForegroundColor DarkGray
