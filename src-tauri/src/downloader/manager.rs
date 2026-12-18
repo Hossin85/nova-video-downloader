@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -517,10 +517,11 @@ impl DownloadManager {
                                     .file_stem()
                                     .map(|s| s.to_string_lossy().to_string())
                                     .unwrap_or_else(|| "video".into());
+                                let stem_path = plan.out_dir.join(stem);
                                 DestPlan {
                                     out_dir: plan.out_dir,
                                     dest: unique,
-                                    stem: plan.out_dir.join(stem),
+                                    stem: stem_path,
                                 }
                             }
                             _ => {

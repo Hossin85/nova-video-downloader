@@ -78,7 +78,7 @@ pub fn run() {
             // Keep the OS autostart entry in sync with the setting.
             {
                 use tauri_plugin_autostart::ManagerExt as _;
-                let auto = app.autostart();
+                let auto = app.autolaunch();
                 if settings.read().unwrap().autostart {
                     let _ = auto.enable();
                 } else {

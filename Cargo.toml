@@ -12,7 +12,7 @@ authors = ["NOVA Video Downloader Contributors"]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "sync", "time", "net"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "json"] }
 anyhow = "1.0"
 thiserror = "2.0"
 uuid = { version = "1.11", features = ["v4", "serde"] }

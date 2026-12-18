@@ -4,6 +4,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use tracing_subscriber::prelude::*;
+
 /// Simple append-only file writer used as a `tracing` target.
 struct FileSink {
     file: Mutex<Option<std::fs::File>>,
@@ -67,11 +69,10 @@ pub fn tail(path: &Path, lines: usize) -> Vec<String> {
     let Ok(content) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    content
-        .lines()
-        .rev()
-        .take(lines)
-        .rev()
+    let all: Vec<&str> = content.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    all[start..]
+        .iter()
         .map(|l| nova_core::utils::scrub_secrets(l))
         .collect()
 }

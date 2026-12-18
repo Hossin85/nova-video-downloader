@@ -38,12 +38,13 @@ pub async fn system_info(state: tauri::State<'_, AppState>) -> CmdResult<SystemI
 
     Ok(SystemInfo {
         app_name: "NOVA Video Downloader".into(),
-        app_version: app_version().await,
+        app_version: app_version(),
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
         data_dir: state.paths.data_dir.display().to_string(),
         temp_dir: state.paths.temp_dir.display().to_string(),
         logs_dir: state.paths.logs_dir.display().to_string(),
+        db_path: db_path.clone(),
         db_size: crate::logging::file_size(std::path::Path::new(&db_path)),
         log_size: crate::logging::file_size(&log_path),
         log_tail: crate::logging::tail(&log_path, 60),

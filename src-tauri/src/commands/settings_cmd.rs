@@ -35,7 +35,7 @@ pub async fn update_settings(
 
     if let Some(enable) = autostart {
         use tauri_plugin_autostart::ManagerExt as _;
-        let auto = _app.autostart();
+        let auto = _app.autolaunch();
         match enable {
             true => {
                 let _ = auto.enable();
