@@ -729,6 +729,8 @@ impl DownloadManager {
             rate_limit_kbps: settings.max_speed_kbps,
             fragment_concurrency: settings.fragment_concurrency,
             retries: settings.retries,
+            js_runtime: engines::find_js_runtime(&self.settings_snapshot(), &self.paths)
+                .map(|p| p.display().to_string()),
         };
 
         let args = build_ytdlp_args(&plan, &dest.stem, ffmpeg_dir.as_deref(), &record.webpage_url);

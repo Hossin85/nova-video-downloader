@@ -9,6 +9,8 @@ use nova_core::{NovaError, Result};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+use crate::system::NoWindow;
+
 /// Stream of updates from the running engine.
 #[derive(Debug, Clone)]
 pub enum YtUpdate {
@@ -33,6 +35,7 @@ pub async fn run_ytdlp(
 
     let mut child = Command::new(engine)
         .args(args)
+        .no_window()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -140,10 +143,15 @@ pub async fn run_ytdlp(
 }
 
 /// Run `yt-dlp -J` for analysis with a hard timeout. Returns raw JSON text.
-pub async fn analyze_with_ytdlp(engine: &Path, url: &str, timeout_secs: u64) -> Result<String> {
+pub async fn analyze_with_ytdlp(
+    engine: &Path,
+    url: &str,
+    timeout_secs: u64,
+    js_runtime: Option<&Path>,
+) -> Result<String> {
     use std::process::Stdio;
 
-    let args: Vec<String> = vec![
+    let mut args: Vec<String> = vec![
         "-J".into(),
         "--no-playlist".into(),
         "--no-warnings".into(),
@@ -151,11 +159,16 @@ pub async fn analyze_with_ytdlp(engine: &Path, url: &str, timeout_secs: u64) -> 
         "--no-color".into(),
         "--socket-timeout".into(),
         "30".into(),
-        url.to_string(),
     ];
+    if let Some(rt) = js_runtime {
+        args.push("--js-runtimes".into());
+        args.push(format!("quickjs:{}", rt.display()));
+    }
+    args.push(url.to_string());
 
     let mut child = Command::new(engine)
         .args(&args)
+        .no_window()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

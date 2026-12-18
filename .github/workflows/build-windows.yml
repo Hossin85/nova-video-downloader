@@ -35,6 +35,8 @@ jobs:
 
       - name: Fetch engines (yt-dlp, ffmpeg - official sources)
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: ./scripts/fetch_engines.ps1
 
       - run: npm ci

@@ -45,6 +45,8 @@ pub struct YtDlpPlan {
     pub rate_limit_kbps: u32,
     pub fragment_concurrency: u32,
     pub retries: u32,
+    /// Path to a QuickJS (`qjs`) runtime for yt-dlp's YouTube JS challenges.
+    pub js_runtime: Option<String>,
 }
 
 impl Default for YtDlpPlan {
@@ -57,8 +59,9 @@ impl Default for YtDlpPlan {
             subtitle_langs: None,
             audio_lang: None,
             rate_limit_kbps: 0,
-            fragment_concurrency: 4,
+            fragment_concurrency: 8,
             retries: 5,
+            js_runtime: None,
         }
     }
 }
@@ -151,6 +154,8 @@ pub fn build_ytdlp_args(
         plan.retries.to_string(),
         "--concurrent-fragments".into(),
         plan.fragment_concurrency.clamp(1, 16).to_string(),
+        "--buffer-size".into(),
+        "256K".into(),
         "--progress-template".into(),
         YTDLP_PROGRESS_TEMPLATE.into(),
         "--print".into(),
@@ -164,6 +169,11 @@ pub fn build_ytdlp_args(
     if let Some(dir) = ffmpeg_dir {
         args.push("--ffmpeg-location".into());
         args.push(dir.display().to_string());
+    }
+
+    if let Some(rt) = plan.js_runtime.as_deref() {
+        args.push("--js-runtimes".into());
+        args.push(format!("quickjs:{rt}"));
     }
 
     if plan.rate_limit_kbps > 0 {
@@ -215,6 +225,17 @@ mod tests {
 
     fn plan() -> YtDlpPlan {
         YtDlpPlan::default()
+    }
+
+    #[test]
+    fn js_runtime_is_passed_when_available() {
+        let mut p = plan();
+        assert!(!build_ytdlp_args(&p, &PathBuf::from("/t/x"), None, "u")
+            .iter()
+            .any(|a| a == "--js-runtimes"));
+        p.js_runtime = Some("C:\\engines\\qjs.exe".into());
+        let j = build_ytdlp_args(&p, &PathBuf::from("/t/x"), None, "u").join(" ");
+        assert!(j.contains("--js-runtimes quickjs:C:\\engines\\qjs.exe"));
     }
 
     #[test]

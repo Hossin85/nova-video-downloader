@@ -113,6 +113,46 @@ if (-not $SkipFFmpeg) {
     }
 }
 
+# -- 3. QuickJS (qjs.exe) - JavaScript runtime used by yt-dlp for YouTube ----
+# Without a JS runtime, YouTube downloads are throttled to ~50 KB/s.
+# quickjs-ng is MIT licensed and tiny (~1 MB). Failure here is non-fatal.
+$qjsPath = Join-Path $Dest "qjs.exe"
+if (-not (Test-Path $qjsPath)) {
+    try {
+        $headers = @{ "User-Agent" = "nova-build" }
+        if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)" }
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/quickjs-ng/quickjs/releases/latest" -Headers $headers
+        Write-Host "  quickjs-ng release $($rel.tag_name); assets: $((($rel.assets | ForEach-Object { $_.name }) -join ', '))" -ForegroundColor DarkGray
+        $cands = $rel.assets | Where-Object { $_.name -match "windows|win" -and $_.name -match "x86_64|x64|amd64" -and $_.name -notmatch "arm|i686|mingw|\.sha|\.sig" }
+        $asset = ($cands | Where-Object { $_.name -match "^qjs" } | Select-Object -First 1)
+        if (-not $asset) { $asset = $cands | Select-Object -First 1 }
+        if ($asset) {
+            $tmp = Join-Path $env:TEMP $asset.name
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmp -UseBasicParsing -TimeoutSec 300
+            if ($asset.name -like "*.zip") {
+                $x = Join-Path $env:TEMP ("qjs-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+                Expand-Archive -Path $tmp -DestinationPath $x -Force
+                $f = Get-ChildItem $x -Recurse -Filter "qjs*.exe" | Where-Object { $_.Name -notmatch "qjsc" } | Select-Object -First 1
+                if ($f) { Copy-Item $f.FullName $qjsPath -Force }
+                Remove-Item $x -Recurse -Force -ErrorAction SilentlyContinue
+            } else {
+                Copy-Item $tmp $qjsPath -Force
+            }
+            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path $qjsPath) {
+            $ver = & $qjsPath --help 2>&1 | Select-Object -First 1
+            Write-Host "  [OK  ] qjs.exe ready ($ver)" -ForegroundColor Green
+        } else {
+            Write-Host "  [WARN] qjs.exe not found in quickjs-ng release - YouTube may be slow" -ForegroundColor Yellow
+        }
+    } catch {
+        Write-Host "  [WARN] qjs.exe download failed: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "  [SKIP] qjs.exe already present" -ForegroundColor DarkGray
+}
+
 Write-Host ""
 Write-Host "=== Engine binaries ready ===" -ForegroundColor Green
 Get-ChildItem $Dest | ForEach-Object {

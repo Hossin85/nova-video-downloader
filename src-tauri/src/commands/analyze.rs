@@ -27,6 +27,7 @@ pub async fn analyze_url(
         &engine,
         &clean,
         ANALYSIS_TIMEOUT_SECS,
+        crate::system::engines::find_js_runtime(&settings, &state.paths).as_deref(),
     )
     .await
     .map_err(CmdErr::from)?;

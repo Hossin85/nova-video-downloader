@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::paths::AppPaths;
+use crate::system::NoWindow;
 use nova_core::settings::Settings;
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +74,12 @@ pub fn find_engine(settings: &Settings, paths: &AppPaths, name: &str) -> Option<
     None
 }
 
+/// Locate the bundled QuickJS runtime (`qjs`) that yt-dlp uses to solve
+/// YouTube's JavaScript challenges. Without it YouTube downloads are throttled.
+pub fn find_js_runtime(settings: &Settings, paths: &AppPaths) -> Option<PathBuf> {
+    find_engine(settings, paths, "qjs")
+}
+
 /// Ask an engine for its version string (first relevant line).
 pub async fn engine_version(engine: &Path, name: &str) -> Option<String> {
     use tokio::process::Command;
@@ -83,6 +90,7 @@ pub async fn engine_version(engine: &Path, name: &str) -> Option<String> {
     };
     let out = Command::new(engine)
         .args(&args)
+        .no_window()
         .stdin(Stdio::null())
         .output()
         .await
