@@ -59,7 +59,7 @@ impl Default for YtDlpPlan {
             subtitle_langs: None,
             audio_lang: None,
             rate_limit_kbps: 0,
-            fragment_concurrency: 8,
+            fragment_concurrency: 16,
             retries: 5,
             js_runtime: None,
         }
@@ -146,16 +146,30 @@ pub fn build_ytdlp_args(
         "--no-color".into(),
         "--newline".into(),
         "--windows-filenames".into(),
+        // `--print` implies quiet mode, which suppresses the progress bar on
+        // piped stdout unless `--progress` is passed explicitly. `--no-quiet`
+        // keeps phase log lines (`[Merger]`, `[ExtractAudio]`, …) available.
+        "--no-quiet".into(),
+        "--progress".into(),
+        "--progress-delta".into(),
+        "0.25".into(),
+        "--continue".into(),
         "--socket-timeout".into(),
         "30".into(),
         "--retries".into(),
         plan.retries.to_string(),
         "--fragment-retries".into(),
         plan.retries.to_string(),
+        "--extractor-retries".into(),
+        plan.retries.min(5).to_string(),
+        "--file-access-retries".into(),
+        "3".into(),
         "--concurrent-fragments".into(),
         plan.fragment_concurrency.clamp(1, 16).to_string(),
         "--buffer-size".into(),
-        "256K".into(),
+        "1M".into(),
+        "--http-chunk-size".into(),
+        "10M".into(),
         "--progress-template".into(),
         YTDLP_PROGRESS_TEMPLATE.into(),
         "--print".into(),
@@ -257,6 +271,12 @@ mod tests {
         assert!(joined.contains("-f bv*+ba/b"));
         assert!(joined.contains("NOVAPROG|"));
         assert!(joined.contains("NOVAFILE|%(filepath)s"));
+        // Progress must be forced on: `--print` implies quiet mode.
+        assert!(args.iter().any(|a| a == "--progress"));
+        assert!(args.iter().any(|a| a == "--no-quiet"));
+        assert!(args.iter().any(|a| a == "--progress-delta"));
+        assert!(joined.contains("--http-chunk-size 10M"));
+        assert!(joined.contains("--buffer-size 1M"));
         assert!(joined.ends_with("https://example.com/v"));
         // The URL must be one atomic argument, never split for a shell.
         assert!(args.iter().any(|a| a == "https://example.com/v"));

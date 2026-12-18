@@ -81,7 +81,7 @@ impl Default for Settings {
             use_site_subfolder: false,
             max_concurrent_downloads: 3,
             connections_per_download: 6,
-            fragment_concurrency: 8,
+            fragment_concurrency: 16,
             max_speed_kbps: 0,
             retries: 5,
             resume_on_start: true,
@@ -135,6 +135,7 @@ impl Settings {
         self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 6);
         self.connections_per_download = self.connections_per_download.clamp(1, 8);
         self.fragment_concurrency = self.fragment_concurrency.clamp(1, 16);
+        self.max_speed_kbps = self.max_speed_kbps.min(10_000_000);
         self.retries = self.retries.clamp(0, 30);
         self.font_scale = self.font_scale.clamp(0.85, 1.35);
         if !matches!(
@@ -183,6 +184,7 @@ mod tests {
         let s = Settings::load(&kv()).unwrap();
         assert_eq!(s.language, "ar");
         assert_eq!(s.max_concurrent_downloads, 3);
+        assert_eq!(s.fragment_concurrency, 16);
         assert!(s.clipboard_monitor);
     }
 

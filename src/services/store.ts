@@ -71,7 +71,10 @@ class DownloadStore {
           row.record.status = ev.status;
           row.record.error = ev.error;
           row.record.errorCode = ev.errorCode;
-          if (["completed", "failed", "cancelled"].includes(ev.status)) row.live = null;
+          if (["completed", "failed", "cancelled", "paused"].includes(ev.status)) row.live = null;
+          if (ev.status === "completed" && row.record.totalBytes != null) {
+            row.record.downloadedBytes = row.record.totalBytes;
+          }
           this.notify();
         }
         break;
@@ -102,6 +105,8 @@ class DownloadStore {
     return this.all().sort((a, b) => {
       const r = rank(a.record.status) - rank(b.record.status);
       if (r !== 0) return r;
+      const p = (b.record.priority ?? 0) - (a.record.priority ?? 0);
+      if (p !== 0) return p;
       return a.record.queuePos - b.record.queuePos;
     });
   }

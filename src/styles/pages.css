@@ -501,6 +501,53 @@
   user-select: text;
 }
 
+.btn-priority.is-priority {
+  color: #f5b301;
+  border-color: rgba(245, 179, 1, 0.45);
+  background: rgba(245, 179, 1, 0.12);
+}
+.btn-priority.is-priority .icon svg {
+  fill: currentColor;
+}
+
+/* ── wide-window layout ───────────────────────────────────────────────── */
+
+@media (min-width: 700px) {
+  .page-settings {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: 14px;
+  }
+  .page-settings > .page-head {
+    grid-column: 1 / -1;
+  }
+  .hist-toolbar {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .hist-toolbar .search-wrap {
+    flex: 1;
+    min-width: 220px;
+  }
+  .dl-card {
+    padding: 13px 14px;
+  }
+  .dl-title {
+    -webkit-line-clamp: 1;
+  }
+}
+
+@media (max-width: 679px) {
+  .nav-btn span {
+    font-size: 0.68rem;
+  }
+  .nav-btn {
+    flex-direction: column;
+  }
+}
+
 /* RTL fine-tuning */
 [dir="rtl"] .fr-chips {
   text-align: start;

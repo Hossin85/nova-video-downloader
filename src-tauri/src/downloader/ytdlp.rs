@@ -78,6 +78,7 @@ pub async fn run_ytdlp(
     let mut reader = BufReader::new(stdout).lines();
     let mut final_path: Option<std::path::PathBuf> = None;
     let mut cancelled = false;
+    let mut stdout_tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
 
     loop {
         tokio::select! {
@@ -98,6 +99,11 @@ pub async fn run_ytdlp(
                             on_update(YtUpdate::Phase(p));
                         } else if let Some(f) = parse_ytdlp_final_file(&l) {
                             final_path = Some(std::path::PathBuf::from(f));
+                        } else if !l.trim().is_empty() {
+                            if stdout_tail.len() >= 20 {
+                                stdout_tail.pop_front();
+                            }
+                            stdout_tail.push_back(l);
                         }
                     }
                     Err(_) => break,
@@ -106,7 +112,7 @@ pub async fn run_ytdlp(
         }
     }
 
-    let _ = child.wait().await;
+    let status = child.wait().await.ok();
     let tail: Vec<String> = stderr_task
         .await
         .unwrap_or_default()
@@ -117,15 +123,36 @@ pub async fn run_ytdlp(
         return Err(NovaError::Cancelled);
     }
 
-    // wait() already returned; get the exit status we observed. When the
-    // stream ended cleanly the process exited — re-check via `id()` being
-    // gone is unnecessary; treat any stderr "ERROR:" as failure.
-    if let Some(err_line) = tail.iter().rev().find(|l| l.contains("ERROR:")) {
-        let msg = err_line
-            .trim_start_matches("ERROR:")
-            .trim()
-            .to_string();
+    // Treat any `ERROR:` line (stderr or stdout) as a failure.
+    let err_line = tail
+        .iter()
+        .rev()
+        .find(|l| l.contains("ERROR:"))
+        .cloned()
+        .or_else(|| {
+            stdout_tail
+                .iter()
+                .rev()
+                .find(|l| l.contains("ERROR:"))
+                .cloned()
+        });
+    if let Some(err_line) = err_line {
+        let idx = err_line.find("ERROR:").map(|i| i + "ERROR:".len()).unwrap_or(0);
+        let msg = err_line[idx..].trim().to_string();
         return Err(nova_core::error::map_engine_error(&msg));
+    }
+
+    // Non-zero exit without an `ERROR:` marker: report the last useful line
+    // instead of pretending the download succeeded.
+    if let Some(st) = status {
+        if !st.success() {
+            let last = tail
+                .last()
+                .cloned()
+                .or_else(|| stdout_tail.back().cloned())
+                .unwrap_or_else(|| format!("yt-dlp exited with {st}"));
+            return Err(nova_core::error::map_engine_error(&last));
+        }
     }
 
     if final_path.is_none() {
@@ -136,7 +163,14 @@ pub async fn run_ytdlp(
             .rev()
             .find_map(|l| l.strip_prefix("[Merger] Merging formats into "))
             .map(|s| s.trim_matches('"').to_string())
-            .map(std::path::PathBuf::from);
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                stdout_tail.iter().rev().find_map(|l| {
+                    l.strip_prefix("[download] ")
+                        .and_then(|s| s.strip_suffix(" has already been downloaded"))
+                        .map(|s| std::path::PathBuf::from(s.trim()))
+                })
+            });
     }
 
     Ok(YtOutcome { final_path })
@@ -158,7 +192,11 @@ pub async fn analyze_with_ytdlp(
         "--ignore-config".into(),
         "--no-color".into(),
         "--socket-timeout".into(),
-        "30".into(),
+        "15".into(),
+        "--retries".into(),
+        "3".into(),
+        "--extractor-retries".into(),
+        "2".into(),
     ];
     if let Some(rt) = js_runtime {
         args.push("--js-runtimes".into());
@@ -198,11 +236,11 @@ pub async fn analyze_with_ytdlp(
         let out = out_task
             .await
             .map_err(|e| NovaError::Other(format!("join: {e}")))??;
-        let _err = err_task
+        let err = err_task
             .await
             .map_err(|e| NovaError::Other(format!("join: {e}")))??;
-        let _ = child.wait().await;
-        Ok::<_, NovaError>(out)
+        let status = child.wait().await;
+        Ok::<_, NovaError>((out, err, status))
     })
     .await;
 
@@ -212,11 +250,28 @@ pub async fn analyze_with_ytdlp(
             Err(NovaError::Engine("analysis timed out".into()))
         }
         Ok(Err(e)) => Err(e),
-        Ok(Ok(bytes)) => {
-            if bytes.is_empty() {
-                Err(NovaError::UnsupportedUrl)
-            } else {
-                Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(Ok((bytes, err_bytes, status))) => {
+            let ok_exit = status.map(|s| s.success()).unwrap_or(true);
+            if !bytes.is_empty() && ok_exit {
+                return Ok(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            // Surface yt-dlp's own error (private video, login required,
+            // unsupported site, …) instead of a generic message.
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            let msg = err_text
+                .lines()
+                .rev()
+                .find(|l| l.contains("ERROR:"))
+                .map(|l| {
+                    l.split_once("ERROR:")
+                        .map(|(_, rest)| rest.trim().to_string())
+                        .unwrap_or_else(|| l.trim().to_string())
+                })
+                .filter(|s| !s.is_empty());
+            match msg {
+                Some(m) => Err(nova_core::error::map_engine_error(&m)),
+                None if bytes.is_empty() => Err(NovaError::UnsupportedUrl),
+                None => Ok(String::from_utf8_lossy(&bytes).into_owned()),
             }
         }
     }

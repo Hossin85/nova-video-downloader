@@ -152,64 +152,107 @@ pub struct AppUpdateInfo {
     pub error: Option<String>,
 }
 
+/// Default update endpoint: the official GitHub repository's latest release.
+const DEFAULT_UPDATE_URL: &str =
+    "https://api.github.com/repos/Hossin85/nova-video-downloader/releases/latest";
+
 /// Check the configured update endpoint (GitHub API `releases/latest`).
-/// The default URL is a placeholder to be replaced after publishing a real
-/// repository — see docs/ENGINES.md.
+/// Falls back to the published releases list when no release exists yet.
 #[tauri::command]
 pub async fn check_app_update(state: tauri::State<'_, AppState>) -> CmdResult<AppUpdateInfo> {
     let settings = state.settings_snapshot();
-    let url = settings.update_url.clone().unwrap_or_else(|| {
-        "https://api.github.com/repos/NOVA-Video-Downloader/nova/releases/latest".into()
-    });
+    let custom = settings
+        .update_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://"))
+        .map(String::from);
+    let url = custom.clone().unwrap_or_else(|| DEFAULT_UPDATE_URL.to_string());
 
     let client = reqwest::Client::builder()
         .user_agent("NOVA-Video-Downloader")
         .build()
         .map_err(|e| CmdErr::from(e.to_string()))?;
 
-    let resp = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await;
-
-    let Ok(resp) = resp else {
-        return Ok(AppUpdateInfo {
-            current: env!("CARGO_PKG_VERSION").into(),
-            latest: None,
-            update_available: false,
-            url: None,
-            error: Some("network unreachable".into()),
-        });
+    let fetch = |target: String| {
+        let client = client.clone();
+        async move {
+            client
+                .get(&target)
+                .header("Accept", "application/vnd.github+json")
+                .timeout(std::time::Duration::from_secs(15))
+                .send()
+                .await
+        }
     };
+
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let mut resp = match fetch(url.clone()).await {
+        Ok(r) => r,
+        Err(_) => {
+            return Ok(AppUpdateInfo {
+                current,
+                latest: None,
+                update_available: false,
+                url: None,
+                error: Some("network unreachable".into()),
+            });
+        }
+    };
+
+    // No release published yet (or a custom URL that 404s): try the releases
+    // list of the official repository so the user still gets a real answer.
+    if !resp.status().is_success() && resp.status() == reqwest::StatusCode::NOT_FOUND && custom.is_none() {
+        let list_url = "https://api.github.com/repos/Hossin85/nova-video-downloader/releases?per_page=1";
+        if let Ok(r2) = fetch(list_url.to_string()).await {
+            if r2.status().is_success() {
+                resp = r2;
+            }
+        }
+    }
+
     if !resp.status().is_success() {
+        let status = resp.status();
+        let hint = if status == reqwest::StatusCode::FORBIDDEN {
+            "HTTP 403 (GitHub API rate limit — try again later)".to_string()
+        } else {
+            format!("HTTP {status}")
+        };
         return Ok(AppUpdateInfo {
-            current: env!("CARGO_PKG_VERSION").into(),
+            current,
             latest: None,
             update_available: false,
             url: None,
-            error: Some(format!("HTTP {}", resp.status())),
+            error: Some(hint),
         });
     }
 
     let json: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-    let latest = json
+    // `releases/latest` returns an object; `releases` returns an array.
+    let release = if json.is_array() {
+        json.as_array().and_then(|a| a.first()).cloned().unwrap_or(serde_json::Value::Null)
+    } else {
+        json
+    };
+    let latest = release
         .get("tag_name")
         .and_then(|v| v.as_str())
         .map(|s| s.trim_start_matches('v').to_string());
-    let html_url = json
+    let html_url = release
         .get("html_url")
         .and_then(|v| v.as_str())
-        .map(String::from);
+        .map(String::from)
+        .or_else(|| {
+            Some("https://github.com/Hossin85/nova-video-downloader/releases".into())
+        });
 
     let update_available = latest
         .as_ref()
-        .map(|l| version_gt(l, env!("CARGO_PKG_VERSION")))
+        .map(|l| version_gt(l, &current))
         .unwrap_or(false);
 
     Ok(AppUpdateInfo {
-        current: env!("CARGO_PKG_VERSION").into(),
+        current,
         latest,
         update_available,
         url: html_url,

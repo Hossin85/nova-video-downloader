@@ -92,6 +92,8 @@
   "dl.conflictSkip": "إلغاء العملية",
   "dl.moveUp": "تقديم في القائمة",
   "dl.moveDown": "تأخير في القائمة",
+  "dl.priorityHigh": "أولوية عالية",
+  "dl.priorityNormal": "أولوية عادية",
   "dl.errorLabel": "الخطأ",
 
   "state.queued": "في الانتظار",

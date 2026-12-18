@@ -92,6 +92,8 @@
   "dl.conflictSkip": "Cancel operation",
   "dl.moveUp": "Move up in queue",
   "dl.moveDown": "Move down in queue",
+  "dl.priorityHigh": "High priority",
+  "dl.priorityNormal": "Normal priority",
   "dl.errorLabel": "Error",
 
   "state.queued": "Waiting",

@@ -14,10 +14,10 @@
     "windows": [
       {
         "title": "NOVA Video Downloader",
-        "width": 460,
-        "height": 680,
-        "minWidth": 380,
-        "minHeight": 560,
+        "width": 820,
+        "height": 600,
+        "minWidth": 560,
+        "minHeight": 440,
         "resizable": true,
         "decorations": false,
         "center": true,

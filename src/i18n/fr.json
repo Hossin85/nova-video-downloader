@@ -92,6 +92,8 @@
   "dl.conflictSkip": "Annuler l'opération",
   "dl.moveUp": "Monter dans la file",
   "dl.moveDown": "Descendre dans la file",
+  "dl.priorityHigh": "Priorité haute",
+  "dl.priorityNormal": "Priorité normale",
   "dl.errorLabel": "Erreur",
 
   "state.queued": "En attente",

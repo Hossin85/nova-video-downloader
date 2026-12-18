@@ -11,7 +11,6 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
 
-use nova_core::database::kv::KvStore;
 use nova_core::database::repo::{self, DownloadRecord, DownloadStatus};
 use nova_core::database::Db;
 use nova_core::downloader::args::{build_ytdlp_args, SubtitleMode, YtDlpPlan};
@@ -82,6 +81,9 @@ pub struct DownloadManager {
     self_weak: Weak<DownloadManager>,
     jobs: Mutex<HashMap<String, Arc<JobHandle>>>,
     live: Mutex<HashMap<String, LiveProgress>>,
+    /// Shared rate limiter per running native download, so speed-limit changes
+    /// in Settings apply to downloads that are already running.
+    limiters: Mutex<HashMap<String, Arc<RateLimiter>>>,
     active: AtomicUsize,
     max_active: AtomicUsize,
     queue_paused: AtomicBool,
@@ -123,6 +125,7 @@ impl DownloadManager {
             self_weak: weak.clone(),
             jobs: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
+            limiters: Mutex::new(HashMap::new()),
             active: AtomicUsize::new(0),
             max_active: AtomicUsize::new(max_active),
             queue_paused: AtomicBool::new(false),
@@ -141,6 +144,16 @@ impl DownloadManager {
     pub fn set_max_active(&self, n: u32) {
         self.max_active.store(n as usize, Ordering::Relaxed);
         self.tick();
+    }
+
+    /// Apply a new global speed limit (KB/s, 0 = unlimited) to every running
+    /// native download immediately.
+    pub fn set_speed_limit_kbps(&self, kbps: u32) {
+        let rate = kbps as u64 * 1024;
+        let limiters = self.limiters.lock().unwrap();
+        for lim in limiters.values() {
+            lim.set_rate(rate);
+        }
     }
 
     pub fn is_queue_paused(&self) -> bool {
@@ -167,7 +180,10 @@ impl DownloadManager {
         }
         if matches!(
             status,
-            DownloadStatus::Completed | DownloadStatus::Failed | DownloadStatus::Cancelled
+            DownloadStatus::Completed
+                | DownloadStatus::Failed
+                | DownloadStatus::Cancelled
+                | DownloadStatus::Paused
         ) {
             self.live.lock().unwrap().remove(id);
         }
@@ -194,7 +210,8 @@ impl DownloadManager {
         let pos = self.queue_counter.fetch_add(1, Ordering::Relaxed);
         {
             let conn = self.db.conn();
-            let _ = repo::update_queue_pos(&conn, id, pos, 0);
+            // Keep the priority chosen by the user (retry/resume must not reset it).
+            let _ = repo::update_queue_pos_only(&conn, id, pos);
         }
         self.set_status(id, DownloadStatus::Queued, None, None);
         self.tick();
@@ -260,6 +277,7 @@ impl DownloadManager {
         if let Some(job) = self.jobs.lock().unwrap().remove(id) {
             job.running.store(false, Ordering::Relaxed);
         }
+        self.limiters.lock().unwrap().remove(id);
         if self.active.load(Ordering::Relaxed) > 0 {
             self.active.fetch_sub(1, Ordering::Relaxed);
         }
@@ -342,6 +360,7 @@ impl DownloadManager {
         self.cancel(id);
         let _ = repo::delete_download(&self.db.conn(), id);
         self.live.lock().unwrap().remove(id);
+        self.limiters.lock().unwrap().remove(id);
         self.jobs.lock().unwrap().remove(id);
 
         if let Some(r) = record {
@@ -404,6 +423,18 @@ impl DownloadManager {
                 job.token.cancel();
             }
         }
+    }
+
+    /// Set a record's scheduling priority (`1` high, `0` normal, `-1` low).
+    pub fn set_priority(&self, id: &str, priority: i64) -> bool {
+        let priority = priority.clamp(-1, 1);
+        let conn = self.db.conn();
+        if repo::update_priority(&conn, id, priority).is_err() {
+            return false;
+        }
+        drop(conn);
+        self.tick();
+        true
     }
 
     pub fn move_in_queue(&self, id: &str, up: bool) -> bool {
@@ -545,21 +576,64 @@ impl DownloadManager {
             }
         };
 
-        // 2. run the engine
-        let result = if record.engine == "native" {
-            match self.run_native(&record, &dest, &job, &settings).await {
-                Ok(outcome) => Ok(outcome),
-                Err(e) => {
-                    // A stale / expired direct URL is re-extracted by yt-dlp.
+        // 2. run the engine (with automatic retry on transient network errors)
+        let max_auto_retries = settings.retries.min(4);
+        let mut auto_retry = 0u32;
+        let result = loop {
+            let attempt = if record.engine == "native" {
+                match self.run_native(&record, &dest, &job, &settings).await {
+                    Ok(outcome) => Ok(outcome),
+                    Err(e) if matches!(e, nova_core::NovaError::Cancelled) => Err(e),
+                    Err(e) => {
+                        // A stale / expired direct URL is re-extracted by yt-dlp.
+                        tracing::warn!(
+                            "job {id}: native engine failed ({}), falling back to yt-dlp",
+                            e.code()
+                        );
+                        self.run_ytdlp(&record, &dest, &job, &settings).await
+                    }
+                }
+            } else {
+                self.run_ytdlp(&record, &dest, &job, &settings).await
+            };
+            match attempt {
+                Err(e)
+                    if is_transient(&e)
+                        && !job.token.is_cancelled()
+                        && auto_retry < max_auto_retries =>
+                {
+                    auto_retry += 1;
                     tracing::warn!(
-                        "job {id}: native engine failed ({}), falling back to yt-dlp",
+                        "job {id}: transient error ({}), automatic retry {auto_retry}/{max_auto_retries}",
                         e.code()
                     );
-                    self.run_ytdlp(&record, &dest, &job, &settings).await
+                    // Publish a zero-speed live sample so the UI shows that the
+                    // job is reconnecting instead of freezing on the last speed.
+                    let prev = self.get_live(&id);
+                    let lp = LiveProgress {
+                        percent: prev.as_ref().map(|l| l.percent).unwrap_or(0.0),
+                        downloaded: prev.as_ref().map(|l| l.downloaded).unwrap_or(0),
+                        total: prev.as_ref().and_then(|l| l.total),
+                        speed_bps: Some(0.0),
+                        eta_secs: None,
+                    };
+                    self.store_live(&id, lp.clone());
+                    self.emit(DlEvent::Progress {
+                        id: id.clone(),
+                        percent: lp.percent,
+                        downloaded: lp.downloaded,
+                        total: lp.total,
+                        speed_bps: lp.speed_bps,
+                        eta_secs: lp.eta_secs,
+                    });
+                    self.set_status(&id, DownloadStatus::Downloading, None, None);
+                    tokio::select! {
+                        _ = job.token.cancelled() => break Err(nova_core::NovaError::Cancelled),
+                        _ = tokio::time::sleep(nova_core::utils::backoff_delay(auto_retry - 1)) => {}
+                    }
                 }
+                other => break other,
             }
-        } else {
-            self.run_ytdlp(&record, &dest, &job, &settings).await
         };
 
         // 3. finalize
@@ -742,29 +816,43 @@ impl DownloadManager {
         })?;
         let mut throttle = DbThrottle::new();
         let db = self.db.clone();
+        // yt-dlp downloads separate video and audio streams one after the
+        // other, resetting its counters for the second stream. Keep the
+        // displayed progress monotonic so the bar never jumps back to 0%.
+        let mut shown_percent = 0.0f64;
+        let mut shown_downloaded = 0u64;
+        let mut shown_total: Option<u64> = None;
         let mut on_update = move |update: YtUpdate| {
             match update {
                 YtUpdate::Progress(s) => {
+                    shown_percent = shown_percent.max(s.percent);
+                    shown_downloaded = shown_downloaded.max(s.downloaded);
+                    if let Some(t) = s.total {
+                        shown_total = Some(shown_total.map_or(t, |cur| cur.max(t)));
+                    }
+                    let percent = shown_percent;
+                    let downloaded = shown_downloaded;
+                    let total = shown_total;
                     let lp = LiveProgress {
-                        percent: s.percent,
-                        downloaded: s.downloaded,
-                        total: s.total,
+                        percent,
+                        downloaded,
+                        total,
                         speed_bps: s.speed_bps,
                         eta_secs: s.eta_secs,
                     };
                     manager.store_live(&mgr_id, lp.clone());
                     manager.emit(DlEvent::Progress {
                         id: mgr_id.clone(),
-                        percent: s.percent,
-                        downloaded: s.downloaded,
-                        total: s.total,
+                        percent,
+                        downloaded,
+                        total,
                         speed_bps: s.speed_bps,
                         eta_secs: s.eta_secs,
                     });
                     if throttle.due() {
                         let conn = db.conn();
                         let _ =
-                            repo::update_progress(&conn, &mgr_id, s.downloaded, s.total, None, None);
+                            repo::update_progress(&conn, &mgr_id, downloaded, total, None, None);
                     }
                 }
                 YtUpdate::Phase(p) => {
@@ -802,11 +890,17 @@ impl DownloadManager {
                 nova_core::NovaError::Engine("no direct url for native engine".into())
             })?;
 
+        let limiter = Arc::new(RateLimiter::new(settings.max_speed_kbps as u64 * 1024));
+        self.limiters
+            .lock()
+            .unwrap()
+            .insert(record.id.clone(), limiter.clone());
+
         let spec = HttpDownloadSpec {
             url: url.to_string(),
             dest_path: dest.dest.clone(),
             connections: settings.connections_per_download,
-            limiter: Arc::new(RateLimiter::new(settings.max_speed_kbps as u64 * 1024)),
+            limiter: limiter.clone(),
             retries: settings.retries,
         };
 
@@ -818,11 +912,20 @@ impl DownloadManager {
         let db = self.db.clone();
 
         let res = run_http_download(spec, job.token.clone(), move |p| {
+            // A resumed download starts from a non-zero byte offset; percent is
+            // derived from the absolute byte counters reported by the engine.
+            let percent = p
+                .total
+                .map(|t| {
+                    if t > 0 {
+                        (p.downloaded as f64 / t as f64 * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
             let lp = LiveProgress {
-                percent: p
-                    .total
-                    .map(|t| (p.downloaded as f64 / t as f64 * 100.0))
-                    .unwrap_or(0.0),
+                percent,
                 downloaded: p.downloaded,
                 total: p.total,
                 speed_bps: p.speed_bps,
@@ -842,11 +945,22 @@ impl DownloadManager {
                 let _ = repo::update_progress(&conn, &mgr_id, p.downloaded, p.total, None, None);
             }
         })
-        .await?;
+        .await;
+        self.limiters.lock().unwrap().remove(&record.id);
+        let res = res?;
 
         let total = std::fs::metadata(&res.final_path).map(|m| m.len()).ok();
         Ok(EngineOutcome { final_path: res.final_path, total_bytes: total })
     }
+}
+
+/// Connection-level failures that are worth retrying automatically without
+/// asking the user (dropped socket, timeout, truncated body, ...).
+fn is_transient(e: &nova_core::NovaError) -> bool {
+    matches!(
+        e,
+        nova_core::NovaError::Http(_) | nova_core::NovaError::Incomplete
+    )
 }
 
 struct EngineOutcome {

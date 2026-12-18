@@ -282,6 +282,24 @@ pub fn update_queue_pos(conn: &Connection, id: &str, queue_pos: i64, priority: i
     Ok(())
 }
 
+/// Update only the queue position, leaving the user-chosen priority intact.
+pub fn update_queue_pos_only(conn: &Connection, id: &str, queue_pos: i64) -> crate::Result<()> {
+    conn.execute(
+        "UPDATE downloads SET queue_pos=?2 WHERE id=?1",
+        params![id, queue_pos],
+    )?;
+    Ok(())
+}
+
+/// Update only the scheduling priority (`1` high, `0` normal, `-1` low).
+pub fn update_priority(conn: &Connection, id: &str, priority: i64) -> crate::Result<()> {
+    conn.execute(
+        "UPDATE downloads SET priority=?2, updated_at=?3 WHERE id=?1",
+        params![id, priority, utils::now_iso()],
+    )?;
+    Ok(())
+}
+
 pub fn get_download(conn: &Connection, id: &str) -> crate::Result<Option<DownloadRecord>> {
     let sql = format!("SELECT {COLS} FROM downloads WHERE id = ?1");
     let mut stmt = conn.prepare(&sql)?;

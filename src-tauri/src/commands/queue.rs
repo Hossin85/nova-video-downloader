@@ -13,6 +13,15 @@ pub async fn queue_move(
 }
 
 #[tauri::command]
+pub async fn set_priority(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    priority: i64,
+) -> CmdResult<bool> {
+    Ok(state.manager.set_priority(&id, priority))
+}
+
+#[tauri::command]
 pub async fn queue_pause_all(state: tauri::State<'_, AppState>) -> CmdResult<bool> {
     state.manager.pause_queue();
     Ok(true)

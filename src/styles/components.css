@@ -410,6 +410,47 @@ input[type="range"] {
   height: 46px;
   font-size: 0.95rem;
 }
+.btn-start.is-busy {
+  opacity: 0.7;
+  cursor: progress;
+}
+
+/* Wide window: video preview on the left, configuration on the right. */
+@media (min-width: 680px) {
+  .video-card {
+    display: grid;
+    grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+    column-gap: 18px;
+    row-gap: 10px;
+    align-items: start;
+    padding: 16px;
+  }
+  .video-card > .thumb-wrap {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .video-card > .video-meta {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .video-card > .error-banner {
+    grid-column: 1;
+    grid-row: 3;
+  }
+  .video-card > .video-config {
+    grid-column: 2;
+    grid-row: 1 / span 4;
+    padding-inline-start: 16px;
+    border-inline-start: 1px solid var(--border);
+  }
+  .video-config .format-list {
+    max-height: 190px;
+  }
+  .video-config .btn-start {
+    height: 42px;
+    margin-top: 2px;
+  }
+}
 
 /* ── format list ──────────────────────────────────────────────────────── */
 

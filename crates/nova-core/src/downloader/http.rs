@@ -8,12 +8,14 @@
 //! Partial state lives next to the destination file:
 //! * `<name>.part`            — single-connection partial data
 //! * `<name>.part<i>`         — per-connection partial data (multi-connection)
-//! * `<name>.part.meta.json`  — validators of the remote resource
+//! * `<name>.part.meta.json`  — validators + connection layout of the remote
 //!
 //! If the server reports a changed `ETag`/`Last-Modified` (or the stored meta
-//! mismatches), the partial files are wiped and the download restarts from
-//! zero — a safe restart instead of a corrupted file.
+//! mismatches, including a changed connection layout), the partial files are
+//! wiped and the download restarts from zero — a safe restart instead of a
+//! corrupted file.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -34,6 +36,14 @@ const MIN_FREE_SPACE: u64 = 32 * 1024 * 1024;
 const SPACE_CHECK_INTERVAL: u64 = 64 * 1024 * 1024;
 /// Multi-connection mode requires at least this many bytes per connection.
 const MIN_BYTES_PER_CONNECTION: u64 = 1024 * 1024;
+/// Maximum number of parallel connections (matches settings clamp).
+const MAX_CONNECTIONS: usize = 8;
+/// Progress callback cadence (5 Hz keeps the UI smooth without flooding IPC).
+const REPORT_INTERVAL: Duration = Duration::from_millis(200);
+/// Rolling window used to compute a stable real-time speed.
+const SPEED_WINDOW: Duration = Duration::from_millis(1500);
+/// Write buffer per connection.
+const WRITE_BUFFER: usize = 512 * 1024;
 
 /// A direct-URL download job description.
 #[derive(Clone)]
@@ -49,7 +59,7 @@ pub struct HttpDownloadSpec {
     pub retries: u32,
 }
 
-/// Progress sample delivered through the callback (~3 Hz).
+/// Progress sample delivered through the callback (~5 Hz).
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpProgress {
@@ -74,6 +84,9 @@ struct PartMeta {
     etag: Option<String>,
     last_modified: Option<String>,
     total: Option<u64>,
+    /// `n` = multi-connection with `n` ranges, `1` = single stream, `0` = legacy.
+    #[serde(default)]
+    connections: u32,
 }
 
 fn part_name(dest: &Path) -> String {
@@ -95,19 +108,27 @@ fn single_part_path(dest: &Path) -> PathBuf {
 fn wipe_parts(dest: &Path) {
     let _ = std::fs::remove_file(meta_path(dest));
     let _ = std::fs::remove_file(single_part_path(dest));
-    for i in 0..8 {
+    for i in 0..MAX_CONNECTIONS {
         let _ = std::fs::remove_file(part_path(dest, i));
     }
 }
 
-fn sum_part_sizes(dest: &Path) -> u64 {
-    let mut total = 0u64;
-    for i in 0..8 {
-        if let Ok(m) = std::fs::metadata(part_path(dest, i)) {
-            total += m.len();
+fn part_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Truncate a part file to `max_len` if a previous run left trailing bytes
+/// (e.g. layout/size changed). Returns the resulting length.
+fn truncate_part(path: &Path, max_len: u64) -> u64 {
+    let len = part_len(path);
+    if len > max_len {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+            if f.set_len(max_len).is_ok() {
+                return max_len;
+            }
         }
     }
-    total
+    len.min(max_len)
 }
 
 /// Run the download. Returns `NovaError::Cancelled` when the token fires —
@@ -120,10 +141,25 @@ pub async fn run_http_download<F>(
 where
     F: FnMut(HttpProgress) + Send + 'static,
 {
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    // Ask for raw bytes so byte offsets and Content-Length stay truthful.
+    default_headers.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        reqwest::header::HeaderValue::from_static("identity"),
+    );
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .default_headers(default_headers)
         .connect_timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(8))
+        // Fail a stalled body instead of hanging forever; a healthy retry then
+        // resumes from the last written byte.
+        .read_timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        // Raw bytes only: transparent decompression would make range offsets
+        // and content lengths disagree with what is written to disk.
+        .no_gzip()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(MAX_CONNECTIONS)
         .build()
         .map_err(|e| crate::NovaError::Http(e.to_string()))?;
 
@@ -139,57 +175,93 @@ where
     // ── 1. probe: range support, size, validators ────────────────────────────
     let (range_ok, total, etag, last_modified) = probe(&client, &spec.url).await?;
 
+    // Empty resource: nothing to stream, just create the (empty) file.
+    if total == Some(0) {
+        wipe_parts(&dest);
+        tokio::fs::write(&dest, b"").await?;
+        return Ok(HttpDownloadResult {
+            final_path: dest,
+            total_bytes: Some(0),
+            etag,
+            last_modified,
+        });
+    }
+
+    let n_conns = (spec.connections as usize).clamp(1, MAX_CONNECTIONS);
+    let multi_ok = range_ok
+        && total.is_some()
+        && n_conns > 1
+        && total.unwrap() >= n_conns as u64 * MIN_BYTES_PER_CONNECTION;
+    // The persisted layout must match, otherwise byte ranges would no longer
+    // line up with the part files and the assembled file would be corrupt.
+    let layout: u32 = if multi_ok { n_conns as u32 } else { 1 };
+
     let existing_meta: Option<PartMeta> = std::fs::read_to_string(meta_path(&dest))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
 
-    let resume_valid = existing_meta
+    let mut resume_ok = existing_meta
         .as_ref()
         .map(|m| {
-            m.url == spec.url && m.etag == etag && m.last_modified == last_modified && m.total == total
+            m.url == spec.url
+                && m.etag == etag
+                && m.last_modified == last_modified
+                && m.total == total
+                && m.connections == layout
         })
         .unwrap_or(false);
 
-    if !resume_valid {
-        // Resource changed (or first run): a safe restart, never a corrupt file.
-        wipe_parts(&dest);
-        let meta = PartMeta {
-            url: spec.url.clone(),
-            etag: etag.clone(),
-            last_modified: last_modified.clone(),
-            total,
-        };
-        std::fs::write(meta_path(&dest), serde_json::to_string(&meta)?)?;
-    }
-
-    let n_conns = spec.connections.min(8) as usize;
-    let multi_ok = range_ok
-        && total.is_some()
-        && spec.connections > 1
-        && total.unwrap() >= spec.connections as u64 * MIN_BYTES_PER_CONNECTION;
-
-    let mut initial = if resume_valid {
+    let mut initial = if resume_ok {
         if multi_ok {
-            sum_part_sizes(&dest)
+            let t = total.unwrap();
+            let chunk = t.div_ceil(n_conns as u64);
+            let mut sum = 0u64;
+            for i in 0..n_conns {
+                let start0 = (i as u64) * chunk;
+                let end0 = ((i as u64 + 1) * chunk).saturating_sub(1).min(t - 1);
+                if start0 > end0 {
+                    continue;
+                }
+                let seg_len = end0 - start0 + 1;
+                sum += truncate_part(&part_path(&dest, i), seg_len).min(seg_len);
+            }
+            sum
         } else {
-            std::fs::metadata(single_part_path(&dest)).map(|m| m.len()).unwrap_or(0)
+            part_len(&single_part_path(&dest))
         }
     } else {
         0
     };
     if let Some(t) = total {
         if initial > t {
+            resume_ok = false;
             initial = 0;
-            wipe_parts(&dest);
         }
     }
 
-    // ── 2. run the engine, with a 3 Hz progress reporter ────────────────────
+    if !resume_ok {
+        // Resource changed (or first run / layout changed): a safe restart,
+        // never a corrupt file.
+        wipe_parts(&dest);
+        initial = 0;
+        let meta = PartMeta {
+            url: spec.url.clone(),
+            etag: etag.clone(),
+            last_modified: last_modified.clone(),
+            total,
+            connections: layout,
+        };
+        std::fs::write(meta_path(&dest), serde_json::to_string(&meta)?)?;
+    }
+
+    // ── 2. run the engine, with a 5 Hz progress reporter ────────────────────
     let counter = Arc::new(AtomicU64::new(initial));
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let reporter = tokio::spawn(progress_reporter(
         counter.clone(),
         total,
         token.clone(),
+        stop_rx,
         on_progress,
     ));
 
@@ -198,7 +270,10 @@ where
     } else {
         run_single(&client, &spec, &token, total, &counter).await
     };
-    reporter.abort();
+    // Let the reporter publish one last real sample (100% on success) even for
+    // downloads so fast that they finish before the first 200 ms tick.
+    let _ = stop_tx.send(true);
+    let _ = reporter.await;
 
     let result_total = run_res?;
 
@@ -245,6 +320,11 @@ async fn probe(
             .and_then(|t| t.trim().parse().ok())
             .unwrap_or(0);
         return Ok((false, Some(total), etag, last_modified));
+    }
+
+    if !resp.status().is_success() {
+        // 403/404/410… fail fast so the manager can fall back to yt-dlp.
+        return Err(crate::NovaError::Http(format!("probe status {}", resp.status())));
     }
 
     let range_ok = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
@@ -294,8 +374,8 @@ async fn run_multi(
                 if token.is_cancelled() {
                     return Err(crate::NovaError::Cancelled);
                 }
-                let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-                let from = start0 + have.min(end0 - start0 + 1);
+                let have = part_len(&part).min(end0 - start0 + 1);
+                let from = start0 + have;
                 if from > end0 {
                     return Ok(());
                 }
@@ -303,12 +383,20 @@ async fn run_multi(
                     Ok(()) => return Ok(()),
                     Err(crate::NovaError::Cancelled) => return Err(crate::NovaError::Cancelled),
                     Err(e) => {
+                        // Progress made during the failed attempt resets the
+                        // retry budget, so long downloads survive rare drops.
+                        if part_len(&part) > have {
+                            attempt = 0;
+                        }
                         attempt += 1;
-                        if attempt > spec.retries.max(1) {
+                        if attempt > spec.retries {
                             return Err(e);
                         }
                         tracing::warn!("connection retry {attempt} ({n_conns} total): {e}");
-                        tokio::time::sleep(crate::utils::backoff_delay(attempt - 1)).await;
+                        tokio::select! {
+                            _ = token.cancelled() => return Err(crate::NovaError::Cancelled),
+                            _ = tokio::time::sleep(crate::utils::backoff_delay(attempt - 1)) => {}
+                        }
                     }
                 }
             }
@@ -337,7 +425,9 @@ async fn run_multi(
     Ok(total)
 }
 
-/// Stream one byte range into a part file.
+/// Stream one byte range into a part file (append-only; the caller resumes
+/// from the current file length).
+#[allow(clippy::too_many_arguments)]
 async fn stream_range(
     client: &reqwest::Client,
     url: &str,
@@ -358,29 +448,25 @@ async fn stream_range(
     if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         return Ok(()); // slice already complete
     }
-    if !resp.status().is_success() {
+    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        if resp.status().is_success() {
+            // A 200 here would stream the whole file into one slice.
+            return Err(crate::NovaError::Http("server ignored range request".into()));
+        }
         return Err(crate::NovaError::Http(format!("status {}", resp.status())));
-    }
-
-    let cur = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
-    // Server ignored Range → the body restarts from byte 0: truncate the part
-    // and correct the shared counter so totals stay accurate.
-    let restart = resp.status() == reqwest::StatusCode::OK;
-    if restart {
-        counter.fetch_sub(cur.min(counter.load(Ordering::Relaxed)), Ordering::Relaxed);
-        std::fs::remove_file(part).ok();
     }
 
     let file = tokio::fs::OpenOptions::new()
         .write(true)
         .create(true)
-        .append(!restart)
+        .append(true)
         .open(part)
         .await?;
-    let mut writer = tokio::io::BufWriter::with_capacity(1 << 20, file);
+    let mut writer = tokio::io::BufWriter::with_capacity(WRITE_BUFFER, file);
 
     let mut stream = resp.bytes_stream();
     let mut since_space_check = 0u64;
+    let mut stream_err: Option<crate::NovaError> = None;
 
     loop {
         tokio::select! {
@@ -391,14 +477,21 @@ async fn stream_range(
             chunk = stream.next() => {
                 match chunk {
                     None => break,
-                    Some(Err(e)) => return Err(crate::NovaError::Http(e.to_string())),
+                    Some(Err(e)) => {
+                        stream_err = Some(crate::NovaError::Http(e.to_string()));
+                        break;
+                    }
                     Some(Ok(bytes)) => {
                         limiter.acquire(bytes.len() as u64).await;
-                        writer.write_all(&bytes).await?;
+                        if let Err(e) = writer.write_all(&bytes).await {
+                            let _ = writer.flush().await;
+                            return Err(crate::NovaError::Io(e));
+                        }
                         counter.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                         since_space_check += bytes.len() as u64;
                         if since_space_check >= SPACE_CHECK_INTERVAL {
                             since_space_check = 0;
+                            writer.flush().await?;
                             check_space(part)?;
                         }
                     }
@@ -406,8 +499,19 @@ async fn stream_range(
             }
         }
     }
+    // Always flush buffered bytes so an error never loses counted progress
+    // and the next resume starts from the exact file length.
     writer.flush().await?;
+    if let Some(e) = stream_err {
+        return Err(e);
+    }
     Ok(())
+}
+
+fn retryable_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
 #[allow(unused_assignments)]
@@ -421,13 +525,12 @@ async fn run_single(
     let dest = &spec.dest_path;
     let part = single_part_path(dest);
     let mut attempt = 0u32;
-    let mut last_err: Option<crate::NovaError> = None;
 
     loop {
         if token.is_cancelled() {
             return Err(crate::NovaError::Cancelled);
         }
-        let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let have = part_len(&part);
         if let Some(t) = total {
             if have >= t {
                 return Ok(t);
@@ -441,22 +544,40 @@ async fn run_single(
         let resp = match request.send().await {
             Ok(r) => r,
             Err(e) => {
-                last_err = Some(crate::NovaError::Http(e.to_string()));
+                let err = crate::NovaError::Http(e.to_string());
                 attempt += 1;
-                if attempt > spec.retries.max(1) {
-                    return Err(last_err.unwrap());
+                if attempt > spec.retries {
+                    return Err(err);
                 }
-                tokio::time::sleep(crate::utils::backoff_delay(attempt - 1)).await;
+                tokio::select! {
+                    _ = token.cancelled() => return Err(crate::NovaError::Cancelled),
+                    _ = tokio::time::sleep(crate::utils::backoff_delay(attempt - 1)) => {}
+                }
                 continue;
             }
         };
-        if !resp.status().is_success() {
-            last_err = Some(crate::NovaError::Http(format!("status {}", resp.status())));
-            attempt += 1;
-            if attempt > spec.retries.max(1) {
-                return Err(last_err.unwrap());
+
+        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            if let Some(t) = total {
+                if have >= t {
+                    return Ok(t);
+                }
             }
-            tokio::time::sleep(crate::utils::backoff_delay(attempt - 1)).await;
+            return Err(crate::NovaError::Http(format!("status {}", resp.status())));
+        }
+        if !resp.status().is_success() {
+            let err = crate::NovaError::Http(format!("status {}", resp.status()));
+            if !retryable_status(resp.status()) {
+                return Err(err);
+            }
+            attempt += 1;
+            if attempt > spec.retries {
+                return Err(err);
+            }
+            tokio::select! {
+                _ = token.cancelled() => return Err(crate::NovaError::Cancelled),
+                _ = tokio::time::sleep(crate::utils::backoff_delay(attempt - 1)) => {}
+            }
             continue;
         }
 
@@ -470,13 +591,13 @@ async fn run_single(
         let file = tokio::fs::OpenOptions::new()
             .write(true)
             .create(true)
-            .append(!restart)
+            .append(!restart && have > 0)
             .open(&part)
             .await?;
-        let mut writer = tokio::io::BufWriter::with_capacity(1 << 20, file);
+        let mut writer = tokio::io::BufWriter::with_capacity(WRITE_BUFFER, file);
         let mut stream = resp.bytes_stream();
         let mut since_space_check = 0u64;
-        last_err = None;
+        let mut last_err: Option<crate::NovaError> = None;
 
         loop {
             tokio::select! {
@@ -494,6 +615,7 @@ async fn run_single(
                         Some(Ok(bytes)) => {
                             spec.limiter.acquire(bytes.len() as u64).await;
                             if let Err(e) = writer.write_all(&bytes).await {
+                                let _ = writer.flush().await;
                                 last_err = Some(crate::NovaError::Io(e));
                                 break;
                             }
@@ -501,19 +623,20 @@ async fn run_single(
                             since_space_check += bytes.len() as u64;
                             if since_space_check >= SPACE_CHECK_INTERVAL {
                                 since_space_check = 0;
-                                if let Err(e) = check_space(&part) {
-                                    return Err(e);
-                                }
+                                writer.flush().await?;
+                                check_space(&part)?;
                             }
                         }
                     }
                 }
             }
         }
+        // Flush before inspecting the outcome so resume lengths and progress
+        // counters always match what is actually on disk.
         writer.flush().await?;
 
         if last_err.is_none() {
-            let done = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            let done = part_len(&part);
             match total {
                 Some(t) if done >= t => return Ok(t),
                 Some(_) => {
@@ -524,11 +647,18 @@ async fn run_single(
             }
         }
 
-        attempt += 1;
-        if attempt > spec.retries.max(1) {
-            return Err(last_err.unwrap());
+        // Progress made during this attempt resets the retry budget.
+        if part_len(&part) > have {
+            attempt = 0;
         }
-        tokio::time::sleep(crate::utils::backoff_delay(attempt - 1)).await;
+        attempt += 1;
+        if attempt > spec.retries {
+            return Err(last_err.unwrap_or(crate::NovaError::Incomplete));
+        }
+        tokio::select! {
+            _ = token.cancelled() => return Err(crate::NovaError::Cancelled),
+            _ = tokio::time::sleep(crate::utils::backoff_delay(attempt - 1)) => {}
+        }
     }
 }
 
@@ -536,44 +666,82 @@ async fn progress_reporter<F: FnMut(HttpProgress) + Send + 'static>(
     counter: Arc<AtomicU64>,
     total: Option<u64>,
     token: CancelToken,
+    mut stop: tokio::sync::watch::Receiver<bool>,
     mut cb: F,
 ) {
-    let mut last = 0u64;
-    let mut last_t = Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_millis(300));
+    let mut window: VecDeque<(Instant, u64)> = VecDeque::with_capacity(16);
+    let mut smoothed = 0.0f64;
+    // Skip the immediate first tick (speed would be meaningless with dt=0)
+    // and report 5 times per second afterwards.
+    let start = tokio::time::Instant::now() + REPORT_INTERVAL;
+    let mut tick = tokio::time::interval_at(start, REPORT_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            // Cancelled: the manager has already switched the job to paused /
+            // cancelled and dropped its live sample, so stay silent.
             _ = token.cancelled() => {
-                cb(sample(&counter, total, &mut last, &mut last_t));
+                return;
+            }
+            // Engine finished (success or failure): publish the final counters.
+            _ = stop.changed() => {
+                cb(sample(&counter, total, &mut window, &mut smoothed));
                 return;
             }
             _ = tick.tick() => {
-                cb(sample(&counter, total, &mut last, &mut last_t));
+                cb(sample(&counter, total, &mut window, &mut smoothed));
             }
         }
     }
 }
 
+/// Compute a stable real-time speed over a rolling window (then lightly
+/// smoothed) instead of the jittery delta of a single 200 ms sample.
 fn sample(
     counter: &Arc<AtomicU64>,
     total: Option<u64>,
-    last: &mut u64,
-    last_t: &mut Instant,
+    window: &mut VecDeque<(Instant, u64)>,
+    smoothed: &mut f64,
 ) -> HttpProgress {
-    let now = counter.load(Ordering::Relaxed);
-    let dt = last_t.elapsed().as_secs_f64().max(0.001);
-    let speed = (now.saturating_sub(*last)) as f64 / dt;
-    *last = now;
-    *last_t = Instant::now();
-    let eta = if speed > 1.0 {
-        total.map(|t| ((t - now.min(t)) as f64 / speed).ceil() as u64)
+    let now_bytes = counter.load(Ordering::Relaxed);
+    let now = Instant::now();
+    window.push_back((now, now_bytes));
+    while window.len() > 2 {
+        match window.front() {
+            Some((t0, _)) if now.duration_since(*t0) > SPEED_WINDOW => {
+                window.pop_front();
+            }
+            _ => break,
+        }
+    }
+    let (t0, b0) = window.front().copied().unwrap_or((now, now_bytes));
+    let span = now.duration_since(t0).as_secs_f64();
+    let raw = if span >= 0.15 {
+        now_bytes.saturating_sub(b0) as f64 / span
+    } else {
+        *smoothed
+    };
+    let speed = if *smoothed <= 0.0 {
+        raw
+    } else {
+        *smoothed * 0.65 + raw * 0.35
+    };
+    *smoothed = speed.max(0.0);
+    let eta = if *smoothed > 1.0 {
+        total.and_then(|t| {
+            if t > now_bytes {
+                Some(((t - now_bytes) as f64 / *smoothed).ceil() as u64)
+            } else {
+                Some(0)
+            }
+        })
     } else {
         None
     };
     HttpProgress {
-        downloaded: now,
+        downloaded: now_bytes,
         total,
-        speed_bps: Some(speed),
+        speed_bps: Some(*smoothed),
         eta_secs: eta,
     }
 }
@@ -596,7 +764,7 @@ async fn assemble(dest: &Path, multi: bool, total: u64) -> Result<()> {
     let mut written = 0u64;
 
     let sources: Vec<PathBuf> = if multi {
-        (0..8).map(|i| part_path(dest, i)).filter(|p| p.exists()).collect()
+        (0..MAX_CONNECTIONS).map(|i| part_path(dest, i)).filter(|p| p.exists()).collect()
     } else {
         vec![single_part_path(dest)]
     };
@@ -619,12 +787,14 @@ async fn assemble(dest: &Path, multi: bool, total: u64) -> Result<()> {
 
     if written != total {
         tracing::error!("assemble mismatch: wrote {written}, expected {total}");
+        // Keep partial files so a later resume can repair the data.
+        let _ = std::fs::remove_file(dest);
         return Err(crate::NovaError::Incomplete);
     }
 
     let _ = std::fs::remove_file(meta_path(dest));
     let _ = std::fs::remove_file(single_part_path(dest));
-    for i in 0..8 {
+    for i in 0..MAX_CONNECTIONS {
         let _ = std::fs::remove_file(part_path(dest, i));
     }
     Ok(())

@@ -8,7 +8,11 @@ pub const YTDLP_PROGRESS_PREFIX: &str = "NOVAPROG|";
 pub const YTDLP_FILE_PREFIX: &str = "NOVAFILE|";
 
 /// The exact `--progress-template` value used by the downloader.
-pub const YTDLP_PROGRESS_TEMPLATE: &str = "download:NOVAPROG|%(progress.progress)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s";
+///
+/// `%(progress._percent_str)s` is used instead of `%(progress.progress)s`:
+/// recent yt-dlp releases print `NA` for the raw float on several extractors
+/// while the formatted percent string is always populated.
+pub const YTDLP_PROGRESS_TEMPLATE: &str = "download:NOVAPROG|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.fragment_index)s|%(progress.fragment_count)s";
 
 /// One progress sample parsed from a yt-dlp line.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -40,7 +44,6 @@ pub fn parse_ytdlp_progress(line: &str) -> Option<ProgressSample> {
     if parts.len() < 8 {
         return None;
     }
-    let percent: f64 = parts[0].trim().parse().ok()?;
     let downloaded: u64 = parts[1].trim().parse().unwrap_or(0);
     let total: Option<u64> = parts[2]
         .trim()
@@ -53,6 +56,30 @@ pub fn parse_ytdlp_progress(line: &str) -> Option<ProgressSample> {
     let fragment_index: Option<u64> = parts[6].trim().parse().ok();
     let fragment_count: Option<u64> = parts[7].trim().parse().ok();
 
+    // Accept both raw numbers (`45.5`) and yt-dlp's formatted `_percent_str`
+    // (`  45.5%`). When the field is `NA`, derive it from the byte counts or
+    // the fragment counters; reject the line only if nothing is usable.
+    let raw_percent = parse_percent(parts[0]);
+    if parts[0].trim().eq_ignore_ascii_case("NA")
+        && downloaded == 0
+        && total.is_none()
+        && fragment_index.is_none()
+    {
+        // Not a single recognizable progress value on this line.
+        return None;
+    }
+    let mut percent = raw_percent.unwrap_or_else(|| match total {
+        Some(t) if t > 0 => (downloaded as f64 / t as f64) * 100.0,
+        _ => 0.0,
+    });
+    if percent <= 0.0 {
+        if let (Some(fi), Some(fc)) = (fragment_index, fragment_count) {
+            if fc > 0 {
+                percent = (fi as f64 / fc as f64) * 100.0;
+            }
+        }
+    }
+
     Some(ProgressSample {
         percent: percent.clamp(0.0, 100.0),
         downloaded,
@@ -62,6 +89,16 @@ pub fn parse_ytdlp_progress(line: &str) -> Option<ProgressSample> {
         fragment_index,
         fragment_count,
     })
+}
+
+/// Parse a yt-dlp percent field (`" 45.5%"`, `"45.5"`, `"100.0%"`). Returns
+/// `None` for `NA` / empty / malformed values.
+fn parse_percent(raw: &str) -> Option<f64> {
+    let s = raw.trim().trim_end_matches('%').trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("NA") {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Extract the final file path from a `NOVAFILE|…` line.
@@ -110,6 +147,26 @@ mod tests {
         assert_eq!(s.total, Some(4096));
         assert_eq!(s.speed_bps, None);
         assert_eq!(s.eta_secs, None);
+    }
+
+    #[test]
+    fn parses_percent_string_from_current_ytdlp() {
+        let s = parse_ytdlp_progress("NOVAPROG|  0.1%|1024|788493|NA|NA|NA|NA|NA").unwrap();
+        assert!((s.percent - 0.1).abs() < 1e-9);
+        assert_eq!(s.downloaded, 1024);
+        assert_eq!(s.total, Some(788493));
+
+        let s = parse_ytdlp_progress("NOVAPROG| 66.4%|523264|788493|NA|4307028.66|0|NA|NA").unwrap();
+        assert!((s.percent - 66.4).abs() < 1e-9);
+        assert_eq!(s.speed_bps, Some(4307028.66));
+    }
+
+    #[test]
+    fn percent_na_falls_back_to_bytes_or_fragments() {
+        let s = parse_ytdlp_progress("NOVAPROG|NA|512|2048|NA|NA|NA|NA|NA").unwrap();
+        assert!((s.percent - 25.0).abs() < 1e-9);
+        let s = parse_ytdlp_progress("NOVAPROG|NA|0|NA|NA|NA|NA|3|10").unwrap();
+        assert!((s.percent - 30.0).abs() < 1e-9);
     }
 
     #[test]

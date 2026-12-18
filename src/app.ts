@@ -122,9 +122,10 @@ async function init() {
 
   await connectEvents(
     (url) => {
-      if (currentPage === "home") {
-        setClipboardSuggestion(url);
-      } else {
+      // Always remember the captured link so the home page shows the
+      // suggestion chip even if the user was on another page.
+      setClipboardSuggestion(url);
+      if (currentPage !== "home") {
         toast("info", t("url.clipboardFound"));
       }
     },

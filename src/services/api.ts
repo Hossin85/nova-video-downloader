@@ -50,6 +50,8 @@ export const api = {
 
   queueMove: (id: string, direction: "up" | "down") =>
     call<boolean>("queue_move", { id, direction }),
+  setPriority: (id: string, priority: number) =>
+    call<boolean>("set_priority", { id, priority }),
   queuePauseAll: () => call<boolean>("queue_pause_all"),
   queueResumeAll: () => call<boolean>("queue_resume_all"),
   queueStartAll: () => call<boolean>("queue_start_all"),

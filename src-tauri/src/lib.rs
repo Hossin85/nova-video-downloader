@@ -123,6 +123,7 @@ pub fn run() {
             commands::downloads::remove_download,
             commands::downloads::resolve_filename_conflict,
             commands::queue::queue_move,
+            commands::queue::set_priority,
             commands::queue::queue_pause_all,
             commands::queue::queue_resume_all,
             commands::queue::queue_start_all,

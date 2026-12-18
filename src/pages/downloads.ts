@@ -11,6 +11,8 @@ import { fmtBytes, fmtEta, fmtPercent, fmtSpeed } from "../services/format";
 let root: HTMLElement;
 let unsub: (() => void) | null = null;
 let renderedIds = new Map<string, HTMLElement>();
+let lastStatus = new Map<string, string>();
+let seedTimer: number | undefined;
 
 export function renderDownloads(): HTMLElement {
   root = document.createElement("section");
@@ -18,18 +20,41 @@ export function renderDownloads(): HTMLElement {
   build();
   void seed();
   unsub?.();
-  unsub = store.subscribe(() => scheduleRender());
+  unsub = store.subscribe(() => {
+    // Status transitions (e.g. completed) can change server-owned fields such
+    // as outPath / totalBytes: refresh the rows from the backend once.
+    let transitioned = false;
+    for (const row of store.all()) {
+      const id = row.record.id;
+      const st = row.record.status;
+      const prev = lastStatus.get(id);
+      if (prev !== undefined && prev !== st) transitioned = true;
+      lastStatus.set(id, st);
+    }
+    if (transitioned) seedSoon();
+    scheduleRender();
+  });
   return root;
 }
 
 export function teardownDownloads() {
   unsub?.();
   unsub = null;
+  window.clearTimeout(seedTimer);
+}
+
+function seedSoon() {
+  window.clearTimeout(seedTimer);
+  seedTimer = window.setTimeout(() => void seed(), 120);
 }
 
 async function seed() {
-  const views = await api.listDownloads({});
-  store.seed(views);
+  try {
+    const views = await api.listDownloads({});
+    store.seed(views);
+  } catch {
+    // transient backend error — the next event will retry
+  }
 }
 
 let renderQueued = false;
@@ -38,6 +63,7 @@ function scheduleRender() {
   renderQueued = true;
   requestAnimationFrame(() => {
     renderQueued = false;
+    if (!root?.isConnected) return;
     renderList();
     renderToolbar();
   });
@@ -142,6 +168,13 @@ function build() {
         case "move-down":
           await api.queueMove(id, "down");
           break;
+        case "priority": {
+          const row = store.get(id);
+          if (!row) break;
+          const high = (row.record.priority ?? 0) > 0;
+          await api.setPriority(id, high ? 0 : 1);
+          break;
+        }
         default:
           break;
       }
@@ -232,6 +265,7 @@ function buildCard(row: DownloadRow): HTMLElement {
       <div class="dl-actions"></div>
     </div>
     <div class="dl-side">
+      <button class="btn btn-icon btn-priority" data-act="priority" title="${t("dl.priorityHigh")}">${icon("star")}</button>
       <button class="btn btn-icon" data-act="move-up" title="${t("dl.moveUp")}">${icon("up")}</button>
       <button class="btn btn-icon" data-act="move-down" title="${t("dl.moveDown")}">${icon("down")}</button>
       <button class="btn btn-icon btn-danger-ghost" data-act="remove" title="${t("actions.remove")}">${icon("trash")}</button>
@@ -271,14 +305,23 @@ function updateCard(card: HTMLElement, row: DownloadRow) {
 
   const size = card.querySelector(".dl-size") as HTMLElement;
   const total = live?.total ?? rec.totalBytes;
+  const done = live?.downloaded ?? rec.downloadedBytes;
   size.textContent =
-    total != null
-      ? `${fmtBytes(live?.downloaded ?? rec.downloadedBytes)} / ${fmtBytes(total)}`
-      : fmtBytes(live?.downloaded ?? rec.downloadedBytes);
+    total != null ? `${fmtBytes(done)} / ${fmtBytes(total)}` : fmtBytes(done);
   const speed = card.querySelector(".dl-speed") as HTMLElement;
   speed.textContent = rec.status === "downloading" ? fmtSpeed(live?.speedBps) : "";
   const eta = card.querySelector(".dl-eta") as HTMLElement;
-  eta.textContent = rec.status === "downloading" ? `${fmtEta(live?.etaSecs)} · ${fmtPercent(pct)}` : fmtPercent(pct);
+  eta.textContent =
+    rec.status === "downloading"
+      ? `${fmtEta(live?.etaSecs)} · ${fmtPercent(pct)}`
+      : fmtPercent(pct);
+
+  const prioBtn = card.querySelector(".btn-priority") as HTMLElement | null;
+  if (prioBtn) {
+    const high = (rec.priority ?? 0) > 0;
+    prioBtn.classList.toggle("is-priority", high);
+    prioBtn.title = high ? t("dl.priorityNormal") : t("dl.priorityHigh");
+  }
 
   const conflict = card.querySelector(".dl-conflict") as HTMLElement;
   conflict.hidden = rec.status !== "conflict";
@@ -293,8 +336,11 @@ function updateCard(card: HTMLElement, row: DownloadRow) {
     errEl.hidden = true;
   }
 
-  // action buttons per state
+  // Action buttons only depend on the lifecycle status: rebuild them only
+  // when the status changes, never on every progress frame.
   const actions = card.querySelector(".dl-actions") as HTMLElement;
+  if (actions.dataset.key === rec.status) return;
+  actions.dataset.key = rec.status;
   const btnDefs: Array<{ act: string; ic: string; label: string }> = [];
   switch (rec.status) {
     case "downloading":

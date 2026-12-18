@@ -32,6 +32,10 @@ pub async fn update_settings(
     if let Some(n) = new_max {
         state.manager.set_max_active(n as u32);
     }
+    // Apply speed-limit changes to downloads already running.
+    state
+        .manager
+        .set_speed_limit_kbps(state.settings_snapshot().max_speed_kbps);
 
     if let Some(enable) = autostart {
         use tauri_plugin_autostart::ManagerExt as _;

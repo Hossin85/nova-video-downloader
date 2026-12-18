@@ -34,6 +34,9 @@ const state: HomeState = {
 
 let root: HTMLElement;
 let analyzing = false;
+let analyzingUrl = "";
+let analyzeSeq = 0;
+let starting = false;
 let clipboardUrl: string | null = null;
 
 // mirrors nova-core/src/security/filename.rs (display only)
@@ -103,6 +106,8 @@ export function renderHome(): HTMLElement {
   root = document.createElement("section");
   root.className = "page page-home";
   build();
+  // Re-show a link captured by the clipboard watcher while another page was open.
+  if (clipboardUrl) setClipboardSuggestion(clipboardUrl);
   return root;
 }
 
@@ -169,6 +174,8 @@ function build() {
       case "clear":
         input.value = "";
         state.info = null;
+        analyzeSeq++;
+        analyzing = false;
         build();
         break;
       case "analyze":
@@ -241,30 +248,42 @@ async function doAnalyze() {
     toast("error", t("url.empty"));
     return;
   }
-  if (analyzing) return;
+  // Ignore a duplicate click on the same link while its analysis is running;
+  // a different link supersedes the in-flight request (latest one wins).
+  if (analyzing && analyzingUrl === url) return;
+  const seq = ++analyzeSeq;
   analyzing = true;
+  analyzingUrl = url;
   statusEl.hidden = false;
   errEl.hidden = true;
+  root.querySelector(".video-empty")?.remove();
   state.info = null;
   state.preset = "best";
   state.customVideo = null;
   state.customAudio = null;
   state.container = "original";
   state.showAll = false;
+  renderVideoCard();
 
   try {
     const info = await api.analyzeUrl(url);
+    if (seq !== analyzeSeq) return;
     state.info = info;
     state.audioLang = "";
+    state.subMode = "";
     renderVideoCard();
   } catch (e) {
+    if (seq !== analyzeSeq) return;
     const err = e as CmdError;
     errEl.hidden = false;
     errEl.textContent = t(`errors.${err.code}`) !== `errors.${err.code}` ? t(`errors.${err.code}`) : err.message;
     renderVideoCard();
   } finally {
-    analyzing = false;
-    statusEl.hidden = true;
+    if (seq === analyzeSeq) {
+      analyzing = false;
+      analyzingUrl = "";
+      statusEl.hidden = true;
+    }
   }
 }
 
@@ -596,7 +615,13 @@ function placeholderThumb(): string {
 
 async function startDownload() {
   const info = state.info;
-  if (!info) return;
+  if (!info || starting) return;
+  const startBtn = root.querySelector<HTMLButtonElement>(".btn-start");
+  starting = true;
+  if (startBtn) {
+    startBtn.disabled = true;
+    startBtn.classList.add("is-busy");
+  }
   const opts: CreateOptions = {
     url: info.webpageUrl,
     title: info.title,
@@ -631,6 +656,13 @@ async function startDownload() {
     const err = e as CmdError;
     const msg = t(`errors.${err.code}`) !== `errors.${err.code}` ? t(`errors.${err.code}`) : err.message;
     toast("error", msg);
+  } finally {
+    starting = false;
+    const btn = root.querySelector<HTMLButtonElement>(".btn-start");
+    if (btn) {
+      btn.disabled = false;
+      btn.classList.remove("is-busy");
+    }
   }
 }
 
