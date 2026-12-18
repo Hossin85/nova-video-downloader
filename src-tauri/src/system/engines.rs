@@ -338,7 +338,8 @@ fn extract_two(zip_path: &Path, dest_dir: &Path, a: &str, b: &str) -> Result<(),
         let mut found = false;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-            let name = entry.name().rsplit('/').next().unwrap_or("").to_string();
+            let full_name = entry.name().map(|n| n.to_string()).unwrap_or_default();
+            let name = full_name.rsplit('/').next().unwrap_or("").to_string();
             if name.eq_ignore_ascii_case(target) {
                 let out_path = dest_dir.join(target);
                 let mut out = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;

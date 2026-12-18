@@ -118,6 +118,20 @@ const COLS: &str = "id, webpage_url, download_url, title, uploader, source_site,
                     error_code, priority, queue_pos, subtitle_mode, audio_lang, etag, \
                     last_modified, created_at, updated_at, completed_at";
 
+/// SQLite integers are signed 64-bit: convert byte counts explicitly
+/// (rusqlite no longer maps `u64` implicitly).
+fn to_sql_u64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn to_sql_opt_u64(v: Option<u64>) -> Option<i64> {
+    v.map(to_sql_u64)
+}
+
+fn from_sql_u64(v: i64) -> u64 {
+    v.max(0) as u64
+}
+
 fn map_row(row: &Row<'_>) -> rusqlite::Result<DownloadRecord> {
     Ok(DownloadRecord {
         id: row.get("id")?,
@@ -137,8 +151,11 @@ fn map_row(row: &Row<'_>) -> rusqlite::Result<DownloadRecord> {
         out_dir: row.get("out_dir")?,
         out_path: row.get("out_path")?,
         temp_dir: row.get("temp_dir")?,
-        total_bytes: row.get("total_bytes")?,
-        downloaded_bytes: row.get("downloaded_bytes").unwrap_or(0),
+        total_bytes: row.get::<_, Option<i64>>("total_bytes")?.map(from_sql_u64),
+        downloaded_bytes: row
+            .get::<_, i64>("downloaded_bytes")
+            .map(from_sql_u64)
+            .unwrap_or(0),
         status: DownloadStatus::parse(&row.get::<_, String>("status")?)
             .unwrap_or(DownloadStatus::Failed),
         error: row.get("error")?,
@@ -179,8 +196,8 @@ pub fn insert_download(conn: &Connection, r: &DownloadRecord) -> crate::Result<(
             r.out_dir,
             r.out_path,
             r.temp_dir,
-            r.total_bytes,
-            r.downloaded_bytes,
+            to_sql_opt_u64(r.total_bytes),
+            to_sql_u64(r.downloaded_bytes),
             r.status.as_str(),
             r.error,
             r.error_code,
@@ -230,7 +247,14 @@ pub fn update_progress(
     conn.execute(
         "UPDATE downloads SET downloaded_bytes=?2, total_bytes=COALESCE(?3, total_bytes), \
          etag=COALESCE(?4, etag), last_modified=COALESCE(?5, last_modified), updated_at=?6 WHERE id=?1",
-        params![id, downloaded, total, etag, last_modified, utils::now_iso()],
+        params![
+            id,
+            to_sql_u64(downloaded),
+            to_sql_opt_u64(total),
+            etag,
+            last_modified,
+            utils::now_iso()
+        ],
     )?;
     Ok(())
 }
@@ -244,7 +268,7 @@ pub fn update_outcome(
 ) -> crate::Result<()> {
     conn.execute(
         "UPDATE downloads SET out_path=?2, total_bytes=COALESCE(?3, total_bytes), downloaded_bytes=COALESCE(?3, downloaded_bytes) WHERE id=?1",
-        params![id, out_path, total],
+        params![id, out_path, to_sql_opt_u64(total)],
     )?;
     Ok(())
 }
