@@ -23,6 +23,10 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Resolve-Path (Join-Path $PSScriptRoot "..")
 
+# Accept both `-Browsers chrome,firefox` (single comma-separated string when
+# invoked with powershell -File) and `-Browsers @("chrome","firefox")`.
+$Browsers = @($Browsers | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
 if (-not $DataDir) { $DataDir = Join-Path $env:APPDATA "com.nova.videodownloader" }
 $browserDir = Join-Path $DataDir "browser"
 if (-not $ExtensionSource) { $ExtensionSource = Join-Path $root "browser-extension" }

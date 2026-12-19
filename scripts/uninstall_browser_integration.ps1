@@ -15,6 +15,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$Browsers = @($Browsers | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 if (-not $DataDir) { $DataDir = Join-Path $env:APPDATA "com.nova.videodownloader" }
 $browserDir = Join-Path $DataDir "browser"
 

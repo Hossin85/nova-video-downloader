@@ -76,9 +76,12 @@ test result: ok. 5 passed; 0 failed; ... finished in 3.41s
 ## 4. كيف تُعاد الاختبارات
 
 ```bash
-cargo test -p nova-core          # نواة + محرك HTTP (76 اختباراً)
-npm run typecheck                # فحص TypeScript
-npm run build                    # tsc + vite
+cargo test -p nova-core          # نواة + محرك HTTP + فقد الطاقة (88 اختباراً)
+cargo test -p nova-native-host   # المضيف الأصلي (12 اختباراً)
+cargo test -p nova-app --lib     # طبقة التطبيق (12 اختباراً)
+npm run build                    # tsc + vite (يشمل npm run typecheck)
 ```
+
+- **اختبار متصفحات حقيقي بدون نافذة التطبيق:** `tests/browser-e2e/` (انظر `README.md` فيه) — شغّل الخادم المحلي، جهّز المكوّنات بمجلد مؤقت عبر سكربت التثبيت، ثم شغّل `run-browser.cjs` لـ Chrome/Brave/Edge. استُخدم لتنفيذ اختبارات المتصفحات الثلاثة (29/29 لكل منها) الموثقة في `docs/BROWSER_INTEGRATION.md` القسم 7.1؛ لا يغطي Firefox ولا نافذة الالتقاط المرئية/المحرك.
 
 وعلى Windows بعد البناء: نفّذ `tests/manual_qa_checklist.md` بنداً بنداً.
