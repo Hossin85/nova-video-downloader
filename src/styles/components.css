@@ -497,3 +497,35 @@ input[type="range"] {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ── analysis loading skeleton ─────────────────────────────────────── */
+.skeleton {
+  background: linear-gradient(90deg, var(--surface-2) 25%, var(--surface-3) 50%, var(--surface-2) 75%);
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.2s ease-in-out infinite;
+  border-radius: 8px;
+}
+.skeleton-line {
+  height: 14px;
+  margin: 8px 0;
+}
+.skeleton-line.tall {
+  height: 38px;
+}
+.skeleton-line.w100 { width: 100%; }
+.skeleton-line.w80 { width: 80%; }
+.skeleton-line.w50 { width: 50%; }
+.video-card-loading .thumb-wrap.skeleton {
+  min-height: 90px;
+}
+.video-card-loading .video-title {
+  opacity: 0.95;
+}
+@keyframes skeleton-shimmer {
+  to {
+    background-position: -200% 0;
+  }
+}
+.no-anim .skeleton {
+  animation: none;
+}

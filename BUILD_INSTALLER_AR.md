@@ -15,14 +15,14 @@
    ثم أعد تشغيل الجهاز.
 2. فك ضغط المجلد في مسار قصير بلا مسافات، مثل `C:\NOVA`.
 3. انقر مرتين على **`BUILD_WINDOWS.bat`** (أول بناء 10–20 دقيقة).
-4. المثبّت في: `target\release\bundle\nsis\NOVA Video Downloader_1.0.1_x64-setup.exe`
+4. المثبّت في: `target\release\bundle\nsis\NOVA Video Downloader_1.1.0_x64-setup.exe`
    وسيُفتح المجلد تلقائياً ويُطبع SHA-256.
 5. (اختياري) شغّل `scripts\package_release.ps1` لتجميع مجلد `Release\` فيه المثبّت + نسخة محمولة + `SHA256SUMS.txt`.
 
 ## الطريقة 2 — بدون تثبيت أي شيء (GitHub Actions)
 1. أنشئ مستودعاً **خاصاً** وارفع محتوى المجلد (ملف `.gitignore` جاهز).
 2. Actions ← **Build Windows Installer** ← Run workflow. بعد دقائق نزّل الملف من Artifacts.
-3. للنشر: أنشئ وسم `v1.0.1` وسيُرفق المثبّت بصفحة Release تلقائياً.
+3. للنشر: أنشئ وسم `v1.1.0` وسيُرفق المثبّت بصفحة Release تلقائياً.
 
 ## ما الذي تم إصلاحه في هذه النسخة
 - مسار المخرجات: المشروع Cargo workspace لذا المجلد هو `target\release` وليس `src-tauri\target\release`؛ كانت السكربتات تبلّغ بعدم وجود مثبّت.

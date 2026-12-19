@@ -140,7 +140,7 @@ npx tauri dev
 `npx tauri build --bundles nsis` (وهو ما يفعله السكربت) ينتج تلقائياً:
 
 - **EXE**: `target\release\nova-app.exe` (يُوزَّع باسم "NOVA Video Downloader.exe" داخل الحزم).
-- **مثبت Windows (NSIS)**: `target\release\bundle\nsis\NOVA Video Downloader_1.0.1_x64-setup.exe` — يثبت البرنامج، يثبت WebView2 عند غيابه، ينشئ اختصار سطح المكتب وقائمة ابدأ **بأيقونة الصورة المرفقة**، ويدعم واجهات التثبيت بالعربية والإنجليزية والفرنسية.
+- **مثبت Windows (NSIS)**: `target\release\bundle\nsis\NOVA Video Downloader_1.1.0_x64-setup.exe` — يثبت البرنامج، يثبت WebView2 عند غيابه، ينشئ اختصار سطح المكتب وقائمة ابدأ **بأيقونة الصورة المرفقة**، ويدعم واجهات التثبيت بالعربية والإنجليزية والفرنسية.
 
 ## 9. أين أجد ملف EXE؟
 
@@ -158,7 +158,7 @@ npx tauri dev
 scripts\package_release.ps1
 ```
 
-ينتج `Release\NOVA-Video-Downloader-1.0.1-Portable.zip` يحوي:
+ينتج `Release\NOVA-Video-Downloader-1.1.0-Portable.zip` يحوي:
 
 ```
 NOVA Video Downloader.exe

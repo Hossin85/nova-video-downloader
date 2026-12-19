@@ -893,12 +893,40 @@ impl DownloadManager {
         }
     }
 
+    /// Run yt-dlp, preferring the aria2c accelerator (many connections per
+    /// file). If the accelerated attempt fails for a reason that can be the
+    /// accelerator's fault, the same job is retried once with yt-dlp's own
+    /// downloader — resume files are shared, so no progress is lost.
     async fn run_ytdlp(
         &self,
         record: &DownloadRecord,
         dest: &DestPlan,
         job: &Arc<JobHandle>,
         settings: &Settings,
+    ) -> Result<EngineOutcome, nova_core::NovaError> {
+        let accel = engines::find_accelerator(&self.settings_snapshot(), &self.paths).is_some();
+        if !accel {
+            return self.run_ytdlp_with(record, dest, job, settings, false).await;
+        }
+        match self.run_ytdlp_with(record, dest, job, settings, true).await {
+            Err(e) if !job.token.is_cancelled() && accelerator_fallback_worthy(&e) => {
+                tracing::warn!(
+                    "job {}: accelerated download failed ({e}); retrying with the built-in downloader",
+                    record.id
+                );
+                self.run_ytdlp_with(record, dest, job, settings, false).await
+            }
+            other => other,
+        }
+    }
+
+    async fn run_ytdlp_with(
+        &self,
+        record: &DownloadRecord,
+        dest: &DestPlan,
+        job: &Arc<JobHandle>,
+        settings: &Settings,
+        use_accelerator: bool,
     ) -> Result<EngineOutcome, nova_core::NovaError> {
         let engine = engines::find_engine(&self.settings_snapshot(), &self.paths, "yt-dlp")
             .ok_or_else(|| nova_core::NovaError::EngineMissing("yt-dlp".into()))?;
@@ -930,6 +958,17 @@ impl DownloadManager {
             retries: settings.retries,
             js_runtime: engines::find_js_runtime(&self.settings_snapshot(), &self.paths)
                 .map(|p| p.display().to_string()),
+            accelerator: if use_accelerator {
+                engines::find_accelerator(&self.settings_snapshot(), &self.paths).map(|p| {
+                    nova_core::downloader::args::Accelerator {
+                        path: p.display().to_string(),
+                        connections: settings.accelerator_connections,
+                    }
+                })
+            } else {
+                None
+            },
+            cache_dir: Some(self.paths.cache_dir.join("yt-dlp").display().to_string()),
         };
 
         let args = build_ytdlp_args(&plan, &dest.stem, ffmpeg_dir.as_deref(), &record.webpage_url);
@@ -1116,6 +1155,33 @@ impl DownloadManager {
     }
 }
 
+/// Should a failed accelerated yt-dlp run be retried without aria2c? Content
+/// errors (private/unavailable/login/unsupported) would fail identically, so
+/// they are not retried; everything else might be the accelerator's fault.
+fn accelerator_fallback_worthy(e: &nova_core::NovaError) -> bool {
+    use nova_core::NovaError as E;
+    match e {
+        E::Cancelled | E::DiskFull { .. } | E::UnsupportedUrl | E::EngineMissing(_) => false,
+        E::Engine(msg) => {
+            let m = msg.to_lowercase();
+            const CONTENT: [&str; 9] = [
+                "private video",
+                "unavailable",
+                "sign in",
+                "log in",
+                "login",
+                "members-only",
+                "age-restricted",
+                "copyright",
+                "not available in your country",
+            ];
+            !CONTENT.iter().any(|c| m.contains(c))
+        }
+        E::Http(_) | E::Io(_) | E::Incomplete | E::Other(_) => true,
+        _ => false,
+    }
+}
+
 /// Extract an HTTP status code from the engine's `status NNN` / `probe status
 /// NNN` error strings.
 fn http_status_of(msg: &str) -> Option<u16> {
@@ -1215,5 +1281,23 @@ fn cleanup_partial(record: &DownloadRecord) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod accel_tests {
+    use super::accelerator_fallback_worthy as worthy;
+    use nova_core::NovaError as E;
+
+    #[test]
+    fn fallback_only_for_accelerator_like_failures() {
+        assert!(worthy(&E::Engine("aria2c exited with code 1".into())));
+        assert!(worthy(&E::Engine("unable to download video data: HTTP Error 403".into())));
+        assert!(worthy(&E::Incomplete));
+        assert!(!worthy(&E::Cancelled));
+        assert!(!worthy(&E::DiskFull { needed: 0, available: 0 }));
+        assert!(!worthy(&E::UnsupportedUrl));
+        assert!(!worthy(&E::Engine("Video unavailable. This video is private".into())));
+        assert!(!worthy(&E::Engine("Sign in to confirm your age".into())));
     }
 }

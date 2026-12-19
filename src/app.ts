@@ -15,7 +15,7 @@ import { setLang, t, onLangChange, type Lang } from "./i18n";
 import { renderHome, setClipboardSuggestion } from "./pages/home";
 import { renderDownloads, teardownDownloads, notifyStateChange } from "./pages/downloads";
 import { renderHistory } from "./pages/history";
-import { renderSettings, applyTheme, applyFontScale, applyAnimations, teardownSettings } from "./pages/settings";
+import { renderSettings, applyTheme, applyFontScale, applyAnimations, teardownSettings, flushPendingSettings } from "./pages/settings";
 import { createCaptureController } from "./components/capture";
 
 type PageId = "home" | "downloads" | "history" | "settings";
@@ -61,6 +61,8 @@ function renderNav() {
 
 async function navigate(page: PageId) {
   if (currentPage === page) return;
+  // never lose a setting that is still waiting for its debounce timer
+  await flushPendingSettings();
   currentPage = page;
   renderNav();
   await mount(page);
@@ -128,6 +130,9 @@ async function init() {
       // Always remember the captured link so the home page shows the
       // suggestion chip even if the user was on another page.
       setClipboardSuggestion(url);
+      // Analyze in the background right now: by the time the user clicks
+      // "use link" the qualities are already cached (instant).
+      void api.prefetchAnalysis(url);
       if (currentPage !== "home") {
         toast("info", t("url.clipboardFound"));
       }

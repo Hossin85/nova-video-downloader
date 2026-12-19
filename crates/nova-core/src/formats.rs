@@ -4,7 +4,7 @@
 use serde::Serialize;
 
 /// One downloadable format/stream reported by yt-dlp.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormatOption {
     pub format_id: String,

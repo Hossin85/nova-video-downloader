@@ -111,6 +111,23 @@ pub fn run() {
             let _ = std::fs::write(&session_lock, format!("pid={} started={}\n", std::process::id(), nova_core::utils::now_iso()));
             manager.restore_on_startup(unclean);
 
+            // Speed: drop expired analysis files and wake yt-dlp up in the
+            // background so the first analysis is not slowed by the engine's
+            // one-time unpacking / antivirus scan.
+            {
+                let cache_dir = paths.cache_dir.clone();
+                let snapshot = settings.read().unwrap().clone();
+                let paths_c = paths.clone();
+                tauri::async_runtime::spawn(async move {
+                    commands::analyze::prune_disk_cache(&cache_dir);
+                    if let Some(engine) =
+                        system::engines::find_engine(&snapshot, &paths_c, "yt-dlp")
+                    {
+                        downloader::ytdlp::warm_up(&engine).await;
+                    }
+                });
+            }
+
             // Clipboard URL watcher (suggests, never auto-starts).
             system::clipboard::spawn_clipboard_watcher(app_handle.clone());
 
@@ -140,6 +157,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::analyze::analyze_url,
+            commands::analyze::prefetch_analysis,
+            commands::analyze::quick_preview,
             commands::downloads::create_download,
             commands::downloads::list_downloads,
             commands::downloads::get_download,

@@ -1,7 +1,7 @@
 {
   "name": "nova-video-downloader",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.1.0",
   "type": "module",
   "description": "NOVA Video Downloader - lightweight professional video downloader built with Rust + Tauri 2",
   "scripts": {

@@ -32,7 +32,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $portable "binaries") | Out
 Copy-Item $exe.FullName (Join-Path $portable "NOVA Video Downloader.exe") -Force
 
 $binDir = Join-Path $root "src-tauri\binaries"
-foreach ($bin in "yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe") {
+foreach ($bin in "yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe", "aria2c.exe", "qjs.exe") {
     $src = Join-Path $binDir $bin
     if (Test-Path $src) { Copy-Item $src (Join-Path $portable "binaries\$bin") -Force }
     else { Write-Host "[WARN] $bin missing - run scripts\fetch_engines.ps1" -ForegroundColor Yellow }

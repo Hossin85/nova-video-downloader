@@ -182,6 +182,7 @@ pub async fn analyze_with_ytdlp(
     url: &str,
     timeout_secs: u64,
     js_runtime: Option<&Path>,
+    cache_dir: Option<&Path>,
 ) -> Result<String> {
     use std::process::Stdio;
 
@@ -197,7 +198,20 @@ pub async fn analyze_with_ytdlp(
         "3".into(),
         "--extractor-retries".into(),
         "2".into(),
+        // Analysis only needs the format list: skip the extra requests that
+        // exist purely to list auto-translated subtitle tracks.
+        "--extractor-args".into(),
+        "youtube:skip=translated_subs".into(),
+        // Never pick up a stray playlist/ratelimit config, never write files.
+        "--no-write-comments".into(),
+        "--no-write-subs".into(),
     ];
+    if let Some(dir) = cache_dir {
+        // A persistent, writable cache keeps the solved YouTube player
+        // signature, so the second analysis is dramatically faster.
+        args.push("--cache-dir".into());
+        args.push(dir.display().to_string());
+    }
     if let Some(rt) = js_runtime {
         args.push("--js-runtimes".into());
         args.push(format!("quickjs:{}", rt.display()));
@@ -275,4 +289,29 @@ pub async fn analyze_with_ytdlp(
             }
         }
     }
+}
+
+/// Start the engine once in the background so its first real use is fast:
+/// a PyInstaller one-file binary unpacks itself and gets scanned by the
+/// antivirus on first launch, which can cost several seconds.
+pub async fn warm_up(engine: &Path) {
+    use std::process::Stdio;
+    let started = std::time::Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(40),
+        Command::new(engine)
+            .arg("--version")
+            .no_window()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await;
+    tracing::info!(
+        "engine warm-up finished in {} ms ({})",
+        started.elapsed().as_millis(),
+        if matches!(res, Ok(Ok(_))) { "ok" } else { "skipped" }
+    );
 }

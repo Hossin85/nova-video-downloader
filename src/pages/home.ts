@@ -1,7 +1,7 @@
 // Home page: URL bar, analysis, video card, real format list, download start.
 import { api } from "../services/api";
 import type { CmdError } from "../services/api";
-import type { FormatOption, VideoInfo, CreateOptions } from "../services/types";
+import type { FormatOption, VideoInfo, CreateOptions, QuickPreview } from "../services/types";
 import { Dropdown, closeAllDropdowns } from "../components/dropdown";
 import { icon } from "../components/icons";
 import { toast } from "../components/toast";
@@ -18,6 +18,8 @@ interface HomeState {
   subMode: string;
   outDir: string | null;
   showAll: boolean;
+  /** instant title/thumbnail shown while the full analysis is still running */
+  preview: QuickPreview | null;
 }
 
 const state: HomeState = {
@@ -30,6 +32,7 @@ const state: HomeState = {
   subMode: "",
   outDir: null,
   showAll: false,
+  preview: null,
 };
 
 let root: HTMLElement;
@@ -38,6 +41,10 @@ let analyzingUrl = "";
 let analyzeSeq = 0;
 let starting = false;
 let clipboardUrl: string | null = null;
+let autoAnalyze = true;
+let elapsedTimer: number | undefined;
+
+const looksLikeUrl = (v: string) => /^https?:\/\/\S+$/i.test(v.trim());
 
 // mirrors nova-core/src/security/filename.rs (display only)
 function sanitizePreview(name: string): string {
@@ -106,6 +113,12 @@ export function renderHome(): HTMLElement {
   root = document.createElement("section");
   root.className = "page page-home";
   build();
+  void api
+    .getSettings()
+    .then((s) => {
+      autoAnalyze = s.autoAnalyze;
+    })
+    .catch(() => {});
   // Re-show a link captured by the clipboard watcher while another page was open.
   if (clipboardUrl) setClipboardSuggestion(clipboardUrl);
   return root;
@@ -162,6 +175,12 @@ function build() {
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") void doAnalyze();
   });
+  // Pasting a link (Ctrl+V or the context menu) starts the analysis at once.
+  input.addEventListener("paste", () => {
+    window.setTimeout(() => {
+      if (autoAnalyze && looksLikeUrl(input.value)) void doAnalyze();
+    }, 0);
+  });
 
   root.addEventListener("click", (e) => {
     const btn = (e.target as HTMLElement).closest("[data-act]") as HTMLElement | null;
@@ -174,8 +193,11 @@ function build() {
       case "clear":
         input.value = "";
         state.info = null;
+        state.preview = null;
         analyzeSeq++;
         analyzing = false;
+        analyzingUrl = "";
+        window.clearInterval(elapsedTimer);
         build();
         break;
       case "analyze":
@@ -217,6 +239,7 @@ async function pasteFromClipboard() {
     (root.querySelector("#url-input") as HTMLInputElement).value = text.trim();
     const clipped = clipboardUrl;
     if (clipped) setClipboardSuggestion(null);
+    if (autoAnalyze && looksLikeUrl(text)) void doAnalyze();
   }
 }
 
@@ -258,6 +281,7 @@ async function doAnalyze() {
   errEl.hidden = true;
   root.querySelector(".video-empty")?.remove();
   state.info = null;
+  state.preview = null;
   state.preset = "best";
   state.customVideo = null;
   state.customAudio = null;
@@ -265,15 +289,35 @@ async function doAnalyze() {
   state.showAll = false;
   renderVideoCard();
 
+  // Live elapsed time so a slow site never looks frozen.
+  const textEl = statusEl.querySelector(".analyze-status-text") as HTMLElement;
+  const startedAt = Date.now();
+  window.clearInterval(elapsedTimer);
+  textEl.textContent = t("actions.analyzing");
+  elapsedTimer = window.setInterval(() => {
+    const secs = Math.floor((Date.now() - startedAt) / 1000);
+    textEl.textContent = secs >= 2 ? `${t("actions.analyzing")} ${secs}s` : t("actions.analyzing");
+  }, 500);
+
+  // Title + thumbnail arrive in a fraction of a second; the format list
+  // follows when yt-dlp finishes.
+  void api.quickPreview(url).then((p) => {
+    if (seq !== analyzeSeq || state.info || !p) return;
+    state.preview = p;
+    renderVideoCard();
+  });
+
   try {
     const info = await api.analyzeUrl(url);
     if (seq !== analyzeSeq) return;
     state.info = info;
+    state.preview = null;
     state.audioLang = "";
     state.subMode = "";
     renderVideoCard();
   } catch (e) {
     if (seq !== analyzeSeq) return;
+    state.preview = null;
     const err = e as CmdError;
     errEl.hidden = false;
     errEl.textContent = t(`errors.${err.code}`) !== `errors.${err.code}` ? t(`errors.${err.code}`) : err.message;
@@ -283,8 +327,50 @@ async function doAnalyze() {
       analyzing = false;
       analyzingUrl = "";
       statusEl.hidden = true;
+      window.clearInterval(elapsedTimer);
     }
   }
+}
+
+/** Skeleton shown while the format list loads (with the instant preview when known). */
+function loadingCard(preview: QuickPreview | null): HTMLElement {
+  const card = document.createElement("div");
+  card.className = "card video-card video-card-loading";
+  const thumbWrap = document.createElement("div");
+  thumbWrap.className = "thumb-wrap";
+  if (preview?.thumbnail) {
+    const img = document.createElement("img");
+    img.className = "thumb";
+    img.alt = "";
+    img.src = preview.thumbnail;
+    thumbWrap.appendChild(img);
+  } else {
+    thumbWrap.classList.add("skeleton");
+  }
+  const meta = document.createElement("div");
+  meta.className = "video-meta";
+  if (preview) {
+    const title = document.createElement("h2");
+    title.className = "video-title";
+    title.dir = "auto";
+    title.textContent = preview.title;
+    meta.appendChild(title);
+    const sub = document.createElement("p");
+    sub.className = "video-sub";
+    sub.dir = "auto";
+    sub.textContent = preview.uploader ?? "";
+    meta.appendChild(sub);
+  } else {
+    meta.innerHTML = '<div class="skeleton skeleton-line w80"></div><div class="skeleton skeleton-line w50"></div>';
+  }
+  card.appendChild(thumbWrap);
+  card.appendChild(meta);
+  const cfg = document.createElement("div");
+  cfg.className = "video-config";
+  cfg.innerHTML =
+    '<div class="skeleton skeleton-line w100 tall"></div><div class="skeleton skeleton-line w100 tall"></div>';
+  card.appendChild(cfg);
+  return card;
 }
 
 function placeholderCard(): HTMLElement {
@@ -298,7 +384,7 @@ function renderVideoCard() {
   const area = root.querySelector(".video-area") as HTMLElement;
   area.innerHTML = "";
   if (!state.info) {
-    area.appendChild(placeholderCard());
+    area.appendChild(analyzing ? loadingCard(state.preview) : placeholderCard());
     return;
   }
   const info = state.info;

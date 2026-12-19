@@ -80,12 +80,23 @@ pub fn find_js_runtime(settings: &Settings, paths: &AppPaths) -> Option<PathBuf>
     find_engine(settings, paths, "qjs")
 }
 
+/// Locate the optional aria2c accelerator (bundled by `fetch_engines.ps1`).
+/// Returns `None` when the user turned the accelerator off or the binary is
+/// not installed — downloads then use yt-dlp's built-in downloader.
+pub fn find_accelerator(settings: &Settings, paths: &AppPaths) -> Option<PathBuf> {
+    if !settings.use_accelerator {
+        return None;
+    }
+    find_engine(settings, paths, "aria2c")
+}
+
 /// Ask an engine for its version string (first relevant line).
 pub async fn engine_version(engine: &Path, name: &str) -> Option<String> {
     use tokio::process::Command;
 
     let args: Vec<&str> = match name {
         "ffmpeg" | "ffprobe" => vec!["-version"],
+        "aria2c" => vec!["--version"],
         _ => vec!["--version"],
     };
     let out = Command::new(engine)
@@ -111,6 +122,7 @@ pub async fn engines_info(settings: &Settings, paths: &AppPaths) -> Vec<EngineIn
         ("yt-dlp", "yt-dlp"),
         ("ffmpeg", "FFmpeg"),
         ("ffprobe", "FFprobe"),
+        ("aria2c", "aria2c (accelerator)"),
     ] {
         let path = find_engine(settings, paths, name);
         let version = match &path {

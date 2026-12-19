@@ -21,6 +21,8 @@ pub struct AppPaths {
     /// Browser integration components: extensions, native host, manifests and
     /// the loopback bridge descriptor (`data_dir/browser`).
     pub browser_dir: PathBuf,
+    /// Persistent caches: analysis results and yt-dlp's solved-player cache.
+    pub cache_dir: PathBuf,
     pub db_path: PathBuf,
     /// `binaries/` next to the installed EXE (or inside resources) — read-only
     /// engines shipped with the installer.
@@ -40,6 +42,7 @@ pub fn resolve(app: &tauri::AppHandle) -> Result<AppPaths, String> {
     let engines_dir = data_dir.join("engines");
     let resume_dir = data_dir.join("resume");
     let browser_dir = data_dir.join("browser");
+    let cache_dir = data_dir.join("cache");
     let db_path = data_dir.join("nova.db");
 
     // Engines shipped with the installer.
@@ -61,7 +64,7 @@ pub fn resolve(app: &tauri::AppHandle) -> Result<AppPaths, String> {
         }
     }
 
-    for dir in [&data_dir, &temp_dir, &logs_dir, &engines_dir, &resume_dir, &browser_dir] {
+    for dir in [&data_dir, &temp_dir, &logs_dir, &engines_dir, &resume_dir, &browser_dir, &cache_dir] {
         std::fs::create_dir_all(dir).map_err(|e| format!("create_dir_all {dir:?}: {e}"))?;
     }
 
@@ -72,6 +75,7 @@ pub fn resolve(app: &tauri::AppHandle) -> Result<AppPaths, String> {
         engines_dir,
         resume_dir,
         browser_dir,
+        cache_dir,
         db_path,
         bundled_binaries,
     })

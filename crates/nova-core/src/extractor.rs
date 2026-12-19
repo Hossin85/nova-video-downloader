@@ -5,7 +5,7 @@ use serde::Serialize;
 use crate::formats::{best_height, parse_formats, FormatOption};
 
 /// Everything the UI needs about a analyzed video.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoInfo {
     pub id: String,

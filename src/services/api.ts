@@ -11,6 +11,7 @@ import type {
   CreateOptions,
   DownloadView,
   EngineInfo,
+  QuickPreview,
   Settings,
   SetupAllResult,
   SystemInfo,
@@ -39,6 +40,12 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 
 export const api = {
   analyzeUrl: (url: string) => call<VideoInfo>("analyze_url", { url }),
+  /** Warm the analysis cache in the background; never throws. */
+  prefetchAnalysis: (url: string) =>
+    call<boolean>("prefetch_analysis", { url }).catch(() => false),
+  /** Instant title + thumbnail (YouTube); null for other sites or on failure. */
+  quickPreview: (url: string) =>
+    call<QuickPreview | null>("quick_preview", { url }).catch(() => null),
 
   createDownload: (options: CreateOptions) => call<DownloadView>("create_download", { options }),
 

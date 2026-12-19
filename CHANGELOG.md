@@ -1,5 +1,61 @@
 # Changelog
 
+## 1.1.0 — 2026-12-19
+
+Speed release: instant quality lists, much faster downloads, safer settings.
+
+### Analysis (qualities appear fast)
+
+- **Instant preview**: YouTube title, channel and thumbnail appear within a
+  fraction of a second (oEmbed) while the full quality list is still loading,
+  with a loading skeleton and a live elapsed-time counter instead of a frozen
+  spinner.
+- **Clipboard pre-fetch**: a link is analyzed in the background the moment it
+  is copied, so pressing "Use link" shows the qualities immediately.
+- **Auto-analyze on paste** (Ctrl+V, context menu or the paste button); can be
+  turned off in Settings.
+- **Persistent analysis cache** (30 minutes, survives restarts) on top of the
+  in-memory cache, plus de-duplication so a pre-fetch and a click on the same
+  link share one yt-dlp process.
+- yt-dlp is started once in the background at launch (the one-file build
+  unpacks itself and is scanned by antivirus on first run), uses a persistent
+  `--cache-dir` so solved YouTube player signatures are reused, and skips the
+  extra requests that only list auto-translated subtitles.
+
+### Download speed
+
+- **Turbo downloads with aria2c** (up to 16 connections per file) for plain
+  HTTP(S) streams handled by yt-dlp — including YouTube video and audio
+  streams. HLS/DASH fragment streams keep yt-dlp's parallel fragment
+  downloader. If aria2c is missing or an accelerated run fails for a reason
+  that may be its fault, the same job is retried automatically with yt-dlp's
+  built-in downloader (resume files are shared). New settings: *Turbo download*
+  and *Turbo connections per file*.
+- The 10 MiB ranged-request workaround is now applied only to YouTube hosts
+  (it slowed every other site down); `--throttled-rate 100K` makes yt-dlp
+  re-extract when a CDN throttles the connection.
+- Native engine default raised from 6 to 8 parallel connections.
+- `scripts/fetch_engines.ps1` fetches aria2c 1.37.0 pinned to a SHA-256
+  (non-fatal if unavailable).
+
+### Settings
+
+- **Fixed lost changes**: toggling two options within the 350 ms debounce
+  window only saved the last one. Changes are now merged and flushed when you
+  leave the page or close the window; failed saves are retried with the next
+  change and show the real error message.
+- Settings written by older versions upgrade cleanly (new keys use defaults;
+  covered by a unit test).
+
+### Quality
+
+- New unit tests: aria2c/yt-dlp argument builder, chunk-size host detection,
+  disk cache round-trip/expiry/pruning, accelerator fallback policy, settings
+  upgrade. The produced yt-dlp command line was also executed against yt-dlp
+  2026.12.12 and aria2c 1.37.0 on a local range server.
+- Workspace / app / installer bumped to 1.1.0.
+
+
 ## 1.0.1 — 2026-12-17
 
 Security hardening after the first user build triggered a Kaspersky

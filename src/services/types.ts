@@ -98,6 +98,13 @@ export interface DownloadView {
   // flattened DownloadRecord (see store.ts unwrap)
 }
 
+/** Title/thumbnail returned within a fraction of a second, before the full analysis. */
+export interface QuickPreview {
+  title: string;
+  uploader: string | null;
+  thumbnail: string | null;
+}
+
 export interface Settings {
   language: string;
   theme: string;
@@ -109,11 +116,15 @@ export interface Settings {
   checkUpdates: boolean;
   clipboardMonitor: boolean;
   notifications: boolean;
+  autoAnalyze: boolean;
+  prefetchClipboard: boolean;
   defaultDir: string | null;
   useSiteSubfolder: boolean;
   maxConcurrentDownloads: number;
   connectionsPerDownload: number;
   fragmentConcurrency: number;
+  useAccelerator: boolean;
+  acceleratorConnections: number;
   maxSpeedKbps: number;
   retries: number;
   resumeOnStart: boolean;

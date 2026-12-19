@@ -29,25 +29,50 @@ let browserLastSetup: SetupAllResult | null = null;
 let browserRefreshTimer: number | undefined;
 let browserStatusSig = "";
 
+// Changes made within the debounce window are MERGED, so toggling two
+// switches quickly never drops the first one, and the pending patch is flushed
+// immediately when the user leaves the page or closes the window.
+let pendingPatch: Partial<Settings> = {};
+
+async function flushSettings() {
+  window.clearTimeout(saveTimer);
+  const patch = pendingPatch;
+  pendingPatch = {};
+  if (Object.keys(patch).length === 0) return;
+  try {
+    const saved = await api.updateSettings(patch);
+    settings = saved;
+    setNotificationSettings(saved);
+    if (patch.language) setLang(patch.language as never);
+    if (patch.theme) applyTheme(patch.theme);
+    if (patch.fontScale) applyFontScale(patch.fontScale);
+    if (patch.animations != null) applyAnimations(patch.animations);
+    toast("success", t("set.saved"));
+  } catch (e) {
+    // keep the unsaved values so the next change retries them
+    pendingPatch = { ...patch, ...pendingPatch };
+    const msg = typeof e === "object" && e && "message" in e ? String((e as { message: unknown }).message) : String(e);
+    toast("error", msg);
+  }
+}
+
 function scheduleSave(patch: Partial<Settings>) {
   if (!settings) return;
   settings = { ...settings, ...patch };
+  pendingPatch = { ...pendingPatch, ...patch };
   window.clearTimeout(saveTimer);
-  saveTimer = window.setTimeout(async () => {
-    try {
-      const saved = await api.updateSettings(patch);
-      settings = saved;
-      setNotificationSettings(saved);
-      if (patch.language) setLang(patch.language as never);
-      if (patch.theme) applyTheme(patch.theme);
-      if (patch.fontScale) applyFontScale(patch.fontScale);
-      if (patch.animations != null) applyAnimations(patch.animations);
-      toast("success", t("set.saved"));
-    } catch (e) {
-      toast("error", String(e));
-    }
-  }, 350);
+  saveTimer = window.setTimeout(() => void flushSettings(), 350);
 }
+
+/** Save anything still waiting (called when navigating away / closing). */
+export function flushPendingSettings(): Promise<void> {
+  return flushSettings();
+}
+
+window.addEventListener("beforeunload", () => void flushSettings());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") void flushSettings();
+});
 
 export function applyTheme(theme: string) {
   const resolved =
@@ -269,6 +294,8 @@ function build() {
   toggle(gen.body, t("set.startMinimized"), "startMinimized");
   toggle(gen.body, t("set.checkUpdates"), "checkUpdates");
   toggle(gen.body, t("set.clipboardMonitor"), "clipboardMonitor");
+  toggle(gen.body, t("set.prefetchClipboard"), "prefetchClipboard", t("set.prefetchClipboardHint"));
+  toggle(gen.body, t("set.autoAnalyze"), "autoAnalyze", t("set.autoAnalyzeHint"));
   toggle(gen.body, t("set.notifications"), "notifications");
   root.appendChild(gen.wrap);
 
@@ -279,6 +306,8 @@ function build() {
   addStepper(dl.body, t("set.maxConcurrent"), "maxConcurrentDownloads", 1, 6);
   addStepper(dl.body, t("set.connections"), "connectionsPerDownload", 1, 8);
   addStepper(dl.body, t("set.fragmentConc"), "fragmentConcurrency", 1, 16);
+  toggle(dl.body, t("set.accelerator"), "useAccelerator", t("set.acceleratorHint"));
+  addStepper(dl.body, t("set.acceleratorConns"), "acceleratorConnections", 1, 16);
   addSpeed(dl.body, t("set.speedLimit"));
   addStepper(dl.body, t("set.retries"), "retries", 0, 30);
   toggle(dl.body, t("set.resumeOnStart"), "resumeOnStart");
@@ -427,7 +456,7 @@ function engineCard(e: EngineInfo): HTMLElement {
       <span class="engine-status">${e.available ? t("set.engineAvailable") : t("set.engineMissing")}</span>
     </div>
     <div class="engine-path mono" dir="ltr"></div>
-    ${e.name !== "ffprobe" ? `<div class="engine-actions"><button class="btn btn-mini" data-act="update">${icon("retry")}<span>${t("set.engineUpdate")}</span></button></div>` : ""}
+    ${e.name !== "ffprobe" && e.name !== "aria2c" ? `<div class="engine-actions"><button class="btn btn-mini" data-act="update">${icon("retry")}<span>${t("set.engineUpdate")}</span></button></div>` : ""}
   `;
   (card.querySelector(".engine-version") as HTMLElement).textContent = e.version ?? "";
   (card.querySelector(".engine-path") as HTMLElement).textContent = e.path ?? "";

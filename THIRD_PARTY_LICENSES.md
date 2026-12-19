@@ -45,6 +45,7 @@ Run `cargo license` to regenerate per-crate license text.
 | `yt-dlp.exe` | https://github.com/yt-dlp/yt-dlp/releases (SHA2-256SUMS verified) | **The Unlicense** (public domain) |
 | `ffmpeg.exe`, `ffprobe.exe` | https://github.com/BtbN/FFmpeg-Builds/releases (`ffmpeg-master-latest-win64-gpl.zip`) | **GPL v3** build of FFmpeg. FFmpeg itself is LGPL-2.1+ with optional GPL components; this build enables them. Source: https://ffmpeg.org/download.html and the BtbN repository above. |
 | `qjs.exe` | https://github.com/quickjs-ng/quickjs/releases | QuickJS-ng JavaScript engine, **MIT**. Used by yt-dlp to solve YouTube JS challenges. |
+| `aria2c.exe` | https://github.com/aria2/aria2/releases (`aria2-1.37.0-win-64bit-build1.zip`, SHA-256 pinned in `scripts/fetch_engines.ps1`) | aria2 download utility, **GPL-2.0-or-later** (with OpenSSL linking exception). Used as yt-dlp's external downloader for multi-connection transfers; run as a separate process. Source: https://github.com/aria2/aria2. |
 
 GPL compliance note: distributing a GPL FFmpeg build requires offering the
 corresponding source. The source is available from the URLs above; keep this

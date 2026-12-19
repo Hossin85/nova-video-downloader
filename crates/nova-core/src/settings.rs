@@ -28,6 +28,11 @@ pub struct Settings {
     pub check_updates: bool,
     pub clipboard_monitor: bool,
     pub notifications: bool,
+    /// analyze a link automatically as soon as it is pasted
+    pub auto_analyze: bool,
+    /// pre-analyze links copied to the clipboard so the qualities are ready
+    /// the moment the user opens them
+    pub prefetch_clipboard: bool,
 
     // ── downloads ────────────────────────────────────────────
     pub default_dir: Option<String>,
@@ -39,6 +44,12 @@ pub struct Settings {
     pub connections_per_download: u32,
     /// concurrent HLS/DASH fragments handed to yt-dlp (1–16)
     pub fragment_concurrency: u32,
+    /// use the bundled aria2c accelerator (multi-connection) for direct
+    /// HTTP(S) streams handled by yt-dlp; falls back to yt-dlp's own
+    /// downloader automatically if aria2c is missing or fails
+    pub use_accelerator: bool,
+    /// connections per file for the accelerator (1–16)
+    pub accelerator_connections: u32,
     /// global speed limit in KB/s; 0 = unlimited
     pub max_speed_kbps: u32,
     /// network retry count before giving up
@@ -76,12 +87,16 @@ impl Default for Settings {
             check_updates: true,
             clipboard_monitor: true,
             notifications: true,
+            auto_analyze: true,
+            prefetch_clipboard: true,
 
             default_dir: None,
             use_site_subfolder: false,
             max_concurrent_downloads: 3,
-            connections_per_download: 6,
+            connections_per_download: 8,
             fragment_concurrency: 16,
+            use_accelerator: true,
+            accelerator_connections: 16,
             max_speed_kbps: 0,
             retries: 5,
             resume_on_start: true,
@@ -135,6 +150,7 @@ impl Settings {
         self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 6);
         self.connections_per_download = self.connections_per_download.clamp(1, 8);
         self.fragment_concurrency = self.fragment_concurrency.clamp(1, 16);
+        self.accelerator_connections = self.accelerator_connections.clamp(1, 16);
         self.max_speed_kbps = self.max_speed_kbps.min(10_000_000);
         self.retries = self.retries.clamp(0, 30);
         self.font_scale = self.font_scale.clamp(0.85, 1.35);
@@ -186,6 +202,21 @@ mod tests {
         assert_eq!(s.max_concurrent_downloads, 3);
         assert_eq!(s.fragment_concurrency, 16);
         assert!(s.clipboard_monitor);
+        assert!(s.auto_analyze && s.prefetch_clipboard && s.use_accelerator);
+        assert_eq!(s.connections_per_download, 8);
+        assert_eq!(s.accelerator_connections, 16);
+    }
+
+    #[test]
+    fn old_settings_json_upgrades_with_new_defaults() {
+        // A settings blob written by v1.0.x has none of the new keys.
+        let kv = kv();
+        kv.set(SETTINGS_KEY, r#"{"language": "en", "connectionsPerDownload": 4}"#)
+            .unwrap();
+        let s = Settings::load(&kv).unwrap();
+        assert_eq!(s.language, "en");
+        assert_eq!(s.connections_per_download, 4, "user value is preserved");
+        assert!(s.use_accelerator && s.auto_analyze);
     }
 
     #[test]
@@ -217,6 +248,7 @@ mod tests {
             .unwrap();
         let s = Settings::load(&kv).unwrap();
         assert_eq!(s.max_concurrent_downloads, 6);
+        assert!((1..=16).contains(&s.accelerator_connections));
         assert_eq!(s.theme, "dark");
         assert_eq!(s.language, "ar");
     }

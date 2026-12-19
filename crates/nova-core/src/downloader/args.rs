@@ -47,6 +47,18 @@ pub struct YtDlpPlan {
     pub retries: u32,
     /// Path to a QuickJS (`qjs`) runtime for yt-dlp's YouTube JS challenges.
     pub js_runtime: Option<String>,
+    /// aria2c multi-connection accelerator for plain HTTP(S) streams.
+    pub accelerator: Option<Accelerator>,
+    /// Persistent yt-dlp cache folder (solved player signatures live here).
+    pub cache_dir: Option<String>,
+}
+
+/// aria2c settings handed to yt-dlp as its external downloader.
+#[derive(Debug, Clone)]
+pub struct Accelerator {
+    pub path: String,
+    /// connections per file (1–16)
+    pub connections: u32,
 }
 
 impl Default for YtDlpPlan {
@@ -62,6 +74,8 @@ impl Default for YtDlpPlan {
             fragment_concurrency: 16,
             retries: 5,
             js_runtime: None,
+            accelerator: None,
+            cache_dir: None,
         }
     }
 }
@@ -127,6 +141,41 @@ pub fn format_rate(kbps: u32) -> String {
     }
 }
 
+/// True for hosts where YouTube's per-request throttling applies. Only there
+/// is the 10 MiB ranged-request trick useful; for every other site it just
+/// adds round-trips and slows the transfer down.
+pub fn is_throttled_host(url: &str) -> bool {
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ["youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com"]
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// aria2c flags tuned for maximum single-file throughput.
+fn aria2c_args(a: &Accelerator, retries: u32) -> String {
+    let n = a.connections.clamp(1, 16);
+    format!(
+        "-x{n} -s{n} -k1M -j{n} --file-allocation=none --disk-cache=64M \
+         --max-tries={t} --retry-wait=2 --connect-timeout=15 --timeout=30 \
+         --min-split-size=1M --allow-piece-length-change=true \
+         --console-log-level=warn --summary-interval=0",
+        t = retries.clamp(1, 10)
+    )
+}
+
 /// Build the complete yt-dlp argument vector.
 ///
 /// The URL is **never** passed through a shell — the caller spawns
@@ -168,8 +217,9 @@ pub fn build_ytdlp_args(
         plan.fragment_concurrency.clamp(1, 16).to_string(),
         "--buffer-size".into(),
         "1M".into(),
-        "--http-chunk-size".into(),
-        "10M".into(),
+        // Re-extract automatically when a CDN throttles the connection.
+        "--throttled-rate".into(),
+        "100K".into(),
         "--progress-template".into(),
         YTDLP_PROGRESS_TEMPLATE.into(),
         "--print".into(),
@@ -188,6 +238,32 @@ pub fn build_ytdlp_args(
     if let Some(rt) = plan.js_runtime.as_deref() {
         args.push("--js-runtimes".into());
         args.push(format!("quickjs:{rt}"));
+    }
+
+    if let Some(dir) = plan.cache_dir.as_deref() {
+        args.push("--cache-dir".into());
+        args.push(dir.to_string());
+    }
+
+    match plan.accelerator.as_ref() {
+        // aria2c opens many connections per file. It is limited to plain
+        // http/https streams; HLS/DASH fragments keep yt-dlp's own parallel
+        // fragment downloader, which is faster for many tiny segments.
+        Some(acc) => {
+            args.push("--downloader".into());
+            // yt-dlp's protocol key is `http` (it covers https too). The
+            // explicit prefix is also required so a Windows path such as
+            // `C:\x\aria2c.exe` is not mistaken for `PROTOCOL:NAME`.
+            args.push(format!("http:{}", acc.path));
+            args.push("--downloader-args".into());
+            args.push(format!("aria2c:{}", aria2c_args(acc, plan.retries)));
+        }
+        None => {
+            if is_throttled_host(url) {
+                args.push("--http-chunk-size".into());
+                args.push("10M".into());
+            }
+        }
     }
 
     if plan.rate_limit_kbps > 0 {
@@ -253,6 +329,56 @@ mod tests {
     }
 
     #[test]
+    fn youtube_keeps_chunk_workaround_without_accelerator() {
+        let p = plan();
+        for u in [
+            "https://www.youtube.com/watch?v=abc",
+            "https://youtu.be/abc",
+            "https://m.youtube.com/watch?v=abc",
+        ] {
+            let j = build_ytdlp_args(&p, &PathBuf::from("/t/x"), None, u).join(" ");
+            assert!(j.contains("--http-chunk-size 10M"), "{u}");
+        }
+        let j = build_ytdlp_args(&p, &PathBuf::from("/t/x"), None, "https://notyoutube.com/v").join(" ");
+        assert!(!j.contains("--http-chunk-size"));
+        assert!(!is_throttled_host("https://evil.com/?u=youtube.com"));
+        assert!(!is_throttled_host("https://youtube.com.evil.net/x"));
+    }
+
+    #[test]
+    fn accelerator_uses_aria2c_for_http_only() {
+        let mut p = plan();
+        p.accelerator = Some(Accelerator { path: "C:\\e\\aria2c.exe".into(), connections: 16 });
+        let args = build_ytdlp_args(&p, &PathBuf::from("/t/x"), None, "https://www.youtube.com/watch?v=a");
+        let j = args.join(" ");
+        assert!(j.contains("--downloader http:C:\\e\\aria2c.exe"));
+        assert!(j.contains("--downloader-args aria2c:-x16 -s16 -k1M"));
+        // aria2c replaces the chunked-range workaround
+        assert!(!j.contains("--http-chunk-size"));
+        // the URL stays one atomic last argument
+        assert_eq!(args.last().unwrap(), "https://www.youtube.com/watch?v=a");
+    }
+
+    #[test]
+    fn accelerator_connections_are_clamped() {
+        let mut p = plan();
+        p.accelerator = Some(Accelerator { path: "a".into(), connections: 99 });
+        let j = build_ytdlp_args(&p, &PathBuf::from("/t/x"), None, "u").join(" ");
+        assert!(j.contains("-x16 -s16"));
+        p.accelerator = Some(Accelerator { path: "a".into(), connections: 0 });
+        let j = build_ytdlp_args(&p, &PathBuf::from("/t/x"), None, "u").join(" ");
+        assert!(j.contains("-x1 -s1"));
+    }
+
+    #[test]
+    fn cache_dir_is_passed() {
+        let mut p = plan();
+        p.cache_dir = Some("C:\\cache".into());
+        let j = build_ytdlp_args(&p, &PathBuf::from("/t/x"), None, "u").join(" ");
+        assert!(j.contains("--cache-dir C:\\cache"));
+    }
+
+    #[test]
     fn rate_formatting() {
         assert_eq!(format_rate(0), "");
         assert_eq!(format_rate(500), "500K");
@@ -275,8 +401,10 @@ mod tests {
         assert!(args.iter().any(|a| a == "--progress"));
         assert!(args.iter().any(|a| a == "--no-quiet"));
         assert!(args.iter().any(|a| a == "--progress-delta"));
-        assert!(joined.contains("--http-chunk-size 10M"));
         assert!(joined.contains("--buffer-size 1M"));
+        assert!(joined.contains("--throttled-rate 100K"));
+        // generic site: no ranged-chunk throttling workaround
+        assert!(!joined.contains("--http-chunk-size"));
         assert!(joined.ends_with("https://example.com/v"));
         // The URL must be one atomic argument, never split for a shell.
         assert!(args.iter().any(|a| a == "https://example.com/v"));
