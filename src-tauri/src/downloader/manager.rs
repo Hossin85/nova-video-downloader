@@ -14,6 +14,9 @@ use tokio::sync::oneshot;
 use nova_core::database::repo::{self, DownloadRecord, DownloadStatus};
 use nova_core::database::Db;
 use nova_core::downloader::args::{build_ytdlp_args, SubtitleMode, YtDlpPlan};
+use nova_core::downloader::checkpoint::{
+    checkpoint_path, read_checkpoint, remove_checkpoint, write_checkpoint, DownloadCheckpoint,
+};
 use nova_core::downloader::{run_http_download, CancelToken, HttpDownloadSpec, RateLimiter};
 use nova_core::security::filename;
 use nova_core::settings::Settings;
@@ -90,7 +93,8 @@ pub struct DownloadManager {
     queue_counter: AtomicI64,
 }
 
-/// Throttle DB progress writes to one update every ~2 seconds.
+/// Throttle DB progress writes to one update every second (the engine writes
+/// its own power-loss-safe checkpoint file independently).
 struct DbThrottle {
     last: Instant,
 }
@@ -100,7 +104,7 @@ impl DbThrottle {
         Self { last: Instant::now() - Duration::from_secs(10) }
     }
     fn due(&mut self) -> bool {
-        if self.last.elapsed() >= Duration::from_secs(2) {
+        if self.last.elapsed() >= Duration::from_secs(1) {
             self.last = Instant::now();
             true
         } else {
@@ -186,6 +190,15 @@ impl DownloadManager {
                 | DownloadStatus::Paused
         ) {
             self.live.lock().unwrap().remove(id);
+        }
+        if status == DownloadStatus::Completed {
+            // The finished file no longer needs browser session headers or a
+            // resume checkpoint: remove both so no cookies linger on disk.
+            {
+                let conn = self.db.conn();
+                let _ = repo::delete_download_auth(&conn, id);
+            }
+            remove_checkpoint(&checkpoint_path(&self.paths.resume_dir, id));
         }
         self.emit(DlEvent::State {
             id: id.to_string(),
@@ -346,6 +359,12 @@ impl DownloadManager {
     pub fn retry(&self, id: &str) -> bool {
         if let Ok(Some(r)) = repo::get_download(&self.db.conn(), id) {
             if matches!(r.status, DownloadStatus::Failed | DownloadStatus::Cancelled) {
+                // An explicit retry after a "resume impossible" error is the
+                // user's consent to discard the incompatible partial data and
+                // restart this job safely from zero.
+                if r.error_code.as_deref() == Some("resume_impossible") {
+                    self.wipe_job_partials(&r);
+                }
                 self.enqueue(id);
                 return true;
             }
@@ -353,11 +372,29 @@ impl DownloadManager {
         false
     }
 
+    /// Delete the partial artifacts belonging to one job (parts + metadata +
+    /// checkpoint). The finished destination file is never touched.
+    fn wipe_job_partials(&self, record: &DownloadRecord) {
+        let cp_path = checkpoint_path(&self.paths.resume_dir, &record.id);
+        if let Some(cp) = read_checkpoint(&cp_path) {
+            if !cp.dest_path.is_empty() {
+                wipe_partials_for_dest(Path::new(&cp.dest_path));
+            }
+        }
+        cleanup_partial(record);
+        remove_checkpoint(&cp_path);
+    }
+
     /// Remove the record (and optionally the file). Running jobs are stopped
     /// and their partial data deleted.
     pub fn remove(&self, id: &str, delete_file: bool) -> bool {
         let record = repo::get_download(&self.db.conn(), id).ok().flatten();
         self.cancel(id);
+        {
+            let conn = self.db.conn();
+            let _ = repo::delete_download_auth(&conn, id);
+        }
+        remove_checkpoint(&checkpoint_path(&self.paths.resume_dir, id));
         let _ = repo::delete_download(&self.db.conn(), id);
         self.live.lock().unwrap().remove(id);
         self.limiters.lock().unwrap().remove(id);
@@ -398,6 +435,30 @@ impl DownloadManager {
     pub fn resume_queue(&self) {
         self.queue_paused.store(false, Ordering::Relaxed);
         self.tick();
+    }
+
+    /// Resume every paused download (used by the "resume all paused" action
+    /// and after power-loss recovery). Returns how many jobs were queued.
+    pub fn resume_all_paused(&self) -> usize {
+        let ids: Vec<String> = {
+            let conn = self.db.conn();
+            let mut stmt = match conn.prepare("SELECT id FROM downloads WHERE status='paused' ORDER BY queue_pos ASC") {
+                Ok(s) => s,
+                Err(_) => return 0,
+            };
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0));
+            match rows {
+                Ok(rows) => rows.filter_map(Result::ok).collect(),
+                Err(_) => return 0,
+            }
+        };
+        self.queue_paused.store(false, Ordering::Relaxed);
+        let mut count = 0usize;
+        for id in ids {
+            self.enqueue(&id);
+            count += 1;
+        }
+        count
     }
 
     pub fn cancel_all(&self) {
@@ -471,22 +532,79 @@ impl DownloadManager {
     // ── startup restore & shutdown ───────────────────────────────────────
 
     /// Restore records left in-flight by a previous session.
-    pub fn restore_on_startup(&self) -> usize {
+    ///
+    /// * `unclean` is true when the previous session did not shut down
+    ///   gracefully (power loss, crash, process kill). In that case every
+    ///   interrupted job is restored to **Paused** with its last safe
+    ///   checkpoint (bytes, total, percentage) so the UI shows the previous
+    ///   progress and a Resume button.
+    /// * After a graceful shutdown the existing `resume_on_start` setting is
+    ///   honoured as before (auto-enqueue when enabled, paused otherwise).
+    pub fn restore_on_startup(&self, unclean: bool) -> usize {
         let records = repo::active_status_records(&self.db.conn()).unwrap_or_default();
         let resume = self.settings_snapshot().resume_on_start;
         let mut restored = 0;
-        for r in records {
-            if resume && r.status != DownloadStatus::Conflict {
+        for mut r in records {
+            let cp_path = checkpoint_path(&self.paths.resume_dir, &r.id);
+            let cp = read_checkpoint(&cp_path);
+            if let Some(cp) = &cp {
+                // Crash during/after final assembly: the complete destination
+                // file is already safely on disk → finish the job instead of
+                // downloading it again.
+                if cp.status == "finalizing" {
+                    if let (Some(total), Ok(md)) = (cp.total_bytes, std::fs::metadata(&cp.dest_path)) {
+                        if md.len() == total {
+                            {
+                                let conn = self.db.conn();
+                                let _ = repo::update_progress(
+                                    &conn,
+                                    &r.id,
+                                    total,
+                                    Some(total),
+                                    cp.etag.as_deref(),
+                                    cp.last_modified.as_deref(),
+                                );
+                                let _ = repo::update_outcome(&conn, &r.id, &cp.dest_path, Some(total));
+                            }
+                            self.set_status(&r.id, DownloadStatus::Completed, None, None);
+                            continue;
+                        }
+                    }
+                }
+                let total = cp.total_bytes.or(r.total_bytes);
+                {
+                    let conn = self.db.conn();
+                    let _ = repo::update_progress(
+                        &conn,
+                        &r.id,
+                        cp.downloaded_bytes,
+                        total,
+                        cp.etag.as_deref(),
+                        cp.last_modified.as_deref(),
+                    );
+                }
+                r.downloaded_bytes = cp.downloaded_bytes;
+                r.total_bytes = total;
+            }
+            if unclean || !resume || r.status == DownloadStatus::Conflict {
+                let code = if unclean { Some("interrupted") } else { None };
+                self.set_status(&r.id, DownloadStatus::Paused, None, code);
+            } else {
                 self.enqueue(&r.id);
                 restored += 1;
-            } else {
-                self.set_status(&r.id, DownloadStatus::Paused, None, None);
             }
         }
         if restored > 0 {
             tracing::info!("restored {restored} download(s) from the previous session");
         }
         restored
+    }
+
+    /// Graceful shutdown: pause everything and drop the session lock so the
+    /// next start knows the shutdown was clean.
+    pub fn mark_graceful_shutdown(&self) {
+        let lock = self.paths.resume_dir.join("session.lock");
+        let _ = std::fs::remove_file(lock);
     }
 
     /// Pause everything on app shutdown, keeping partial files for resume.
@@ -580,10 +698,16 @@ impl DownloadManager {
         let max_auto_retries = settings.retries.min(4);
         let mut auto_retry = 0u32;
         let result = loop {
+            let is_browser_capture = record.format_selector.as_deref() == Some("browser");
             let attempt = if record.engine == "native" {
                 match self.run_native(&record, &dest, &job, &settings).await {
                     Ok(outcome) => Ok(outcome),
                     Err(e) if matches!(e, nova_core::NovaError::Cancelled) => Err(e),
+                    Err(e) if matches!(e, nova_core::NovaError::ResumeImpossible(_)) => Err(e),
+                    Err(e) if matches!(e, nova_core::NovaError::DiskFull { .. }) => Err(e),
+                    // Browser-captured links come from a webpage, so yt-dlp
+                    // must never be pointed at the page as a fallback.
+                    Err(e) if is_browser_capture => Err(e),
                     Err(e) => {
                         // A stale / expired direct URL is re-extracted by yt-dlp.
                         tracing::warn!(
@@ -600,12 +724,13 @@ impl DownloadManager {
                 Err(e)
                     if is_transient(&e)
                         && !job.token.is_cancelled()
-                        && auto_retry < max_auto_retries =>
+                        && (auto_retry < max_auto_retries || is_connectivity_error(&e)) =>
                 {
                     auto_retry += 1;
                     tracing::warn!(
-                        "job {id}: transient error ({}), automatic retry {auto_retry}/{max_auto_retries}",
-                        e.code()
+                        "job {id}: transient error ({}), automatic retry {auto_retry} (connectivity={})",
+                        e.code(),
+                        is_connectivity_error(&e)
                     );
                     // Publish a zero-speed live sample so the UI shows that the
                     // job is reconnecting instead of freezing on the last speed.
@@ -659,7 +784,7 @@ impl DownloadManager {
                     tracing::info!("job {id}: paused, partial data kept");
                 } else {
                     if !self.settings_snapshot().keep_temp_on_cancel {
-                        cleanup_partial(&record);
+                        self.wipe_job_partials(&record);
                     }
                     self.set_status(&id, DownloadStatus::Cancelled, None, None);
                 }
@@ -822,6 +947,15 @@ impl DownloadManager {
         let mut shown_percent = 0.0f64;
         let mut shown_downloaded = 0u64;
         let mut shown_total: Option<u64> = None;
+        let cp_path = checkpoint_path(&self.paths.resume_dir, &record.id);
+        let mut cp_base = DownloadCheckpoint::new(
+            &record.id,
+            "ytdlp",
+            &record.webpage_url,
+            &record.title,
+            &dest.dest.display().to_string(),
+        );
+        cp_base.total_bytes = record.total_bytes;
         let mut on_update = move |update: YtUpdate| {
             match update {
                 YtUpdate::Progress(s) => {
@@ -853,6 +987,11 @@ impl DownloadManager {
                         let conn = db.conn();
                         let _ =
                             repo::update_progress(&conn, &mgr_id, downloaded, total, None, None);
+                        drop(conn);
+                        let mut cp = cp_base.clone();
+                        cp.status = "downloading".into();
+                        cp.set_progress(downloaded, total);
+                        let _ = write_checkpoint(&cp_path, &cp);
                     }
                 }
                 YtUpdate::Phase(p) => {
@@ -863,6 +1002,11 @@ impl DownloadManager {
                     };
                     if !matches!(st, DownloadStatus::Downloading) {
                         manager.set_status(&mgr_id, st, None, None);
+                    }
+                    if matches!(st, DownloadStatus::Merging | DownloadStatus::Converting) {
+                        cp_base.status = "finalizing".into();
+                        cp_base.set_progress(cp_base.downloaded_bytes, cp_base.total_bytes);
+                        let _ = write_checkpoint(&cp_path, &cp_base);
                     }
                 }
             }
@@ -896,12 +1040,30 @@ impl DownloadManager {
             .unwrap()
             .insert(record.id.clone(), limiter.clone());
 
+        // Browser-session headers (Referer / User-Agent / Cookie) captured for
+        // authenticated downloads. Absent for ordinary links.
+        let auth = {
+            let conn = self.db.conn();
+            repo::get_download_auth(&conn, &record.id).ok().flatten()
+        };
+        let headers = auth.as_ref().map(|a| a.to_header_list()).unwrap_or_default();
+        let cp_path = checkpoint_path(&self.paths.resume_dir, &record.id);
+        let filename = dest
+            .dest
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| record.title.clone());
+
         let spec = HttpDownloadSpec {
             url: url.to_string(),
             dest_path: dest.dest.clone(),
             connections: settings.connections_per_download,
             limiter: limiter.clone(),
             retries: settings.retries,
+            headers,
+            job_id: Some(record.id.clone()),
+            filename: Some(filename),
+            checkpoint_file: Some(cp_path),
         };
 
         let mgr_id = record.id.clone();
@@ -954,13 +1116,53 @@ impl DownloadManager {
     }
 }
 
+/// Extract an HTTP status code from the engine's `status NNN` / `probe status
+/// NNN` error strings.
+fn http_status_of(msg: &str) -> Option<u16> {
+    let lower = msg.to_ascii_lowercase();
+    let idx = lower.find("status ")? + "status ".len();
+    let digits: String = lower[idx..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u16>().ok()
+}
+
 /// Connection-level failures that are worth retrying automatically without
-/// asking the user (dropped socket, timeout, truncated body, ...).
+/// asking the user (dropped socket, timeout, truncated body, 5xx, 408, 429).
+/// Client errors such as 403/404/410 are permanent and fail immediately.
 fn is_transient(e: &nova_core::NovaError) -> bool {
-    matches!(
-        e,
-        nova_core::NovaError::Http(_) | nova_core::NovaError::Incomplete
-    )
+    match e {
+        nova_core::NovaError::Incomplete => true,
+        nova_core::NovaError::Http(msg) => match http_status_of(msg) {
+            Some(code) => code >= 500 || code == 408 || code == 429,
+            None => true,
+        },
+        _ => false,
+    }
+}
+
+/// Connectivity-level failures are retried indefinitely with gradual backoff
+/// (capped at 30 s) so a download resumes by itself once the network returns.
+fn is_connectivity_error(e: &nova_core::NovaError) -> bool {
+    match e {
+        nova_core::NovaError::Incomplete => true,
+        nova_core::NovaError::Http(msg) => match http_status_of(msg) {
+            Some(code) => code == 408 || code == 429 || code >= 500,
+            None => true,
+        },
+        _ => false,
+    }
+}
+
+/// Remove every native-engine partial artifact belonging to `dest` (parts,
+/// metadata, assembling temp). The destination file itself is never touched.
+fn wipe_partials_for_dest(dest: &Path) {
+    let Some(name) = dest.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
+    let Some(dir) = dest.parent() else { return };
+    let _ = std::fs::remove_file(dir.join(format!("{name}.part")));
+    let _ = std::fs::remove_file(dir.join(format!("{name}.part.meta.json")));
+    let _ = std::fs::remove_file(dir.join(format!("{name}.nova-assembling")));
+    for i in 0..8 {
+        let _ = std::fs::remove_file(dir.join(format!("{name}.part{i}")));
+    }
 }
 
 struct EngineOutcome {

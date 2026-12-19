@@ -1,7 +1,7 @@
 //! Integration tests for the native HTTP engine against a small local test
 //! server that supports Range requests, ETags and resume semantics.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -107,13 +107,16 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ServerState>) {
     while i <= body_to {
         buf.push(expected_byte(i, version));
         if buf.len() == 65536 {
-            stream.write_all(&buf).await.unwrap();
+            // The client may cancel mid-stream (resume tests): that is expected.
+            if stream.write_all(&buf).await.is_err() {
+                return;
+            }
             buf.clear();
         }
         i += 1;
     }
-    if !buf.is_empty() {
-        stream.write_all(&buf).await.unwrap();
+    if !buf.is_empty() && stream.write_all(&buf).await.is_err() {
+        return;
     }
     let _ = stream.flush().await;
     resp.clear();
@@ -126,6 +129,10 @@ fn spec(url: &str, dir: &std::path::Path, conns: u32) -> HttpDownloadSpec {
         connections: conns,
         limiter: Arc::new(RateLimiter::new(0)),
         retries: 3,
+        headers: Vec::new(),
+        job_id: None,
+        filename: None,
+        checkpoint_file: None,
     }
 }
 
@@ -213,7 +220,29 @@ async fn restarts_when_server_changes() {
     // The remote resource changes between runs.
     state.version.store(2, Ordering::SeqCst);
 
+    // Resuming must refuse to merge parts from different versions: the
+    // partial data is kept untouched and a clear ResumeImpossible error is
+    // returned (the app's Retry button is the explicit user decision that
+    // clears the stale parts and starts over).
     spec.limiter = Arc::new(RateLimiter::new(0));
+    let res = nova_core::downloader::run_http_download(spec.clone(), CancelToken::new(), |_| {}).await;
+    assert!(
+        matches!(res, Err(nova_core::NovaError::ResumeImpossible(_))),
+        "expected ResumeImpossible, got {:?}",
+        res.map(|r| r.total_bytes)
+    );
+    assert!(
+        !dir.path().read_dir().unwrap().all(|e| e.unwrap().file_name() == "out.bin"),
+        "partial data must be kept after ResumeImpossible"
+    );
+
+    // Explicit retry: clear the incompatible parts, then download fresh.
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let p = entry.unwrap().path();
+        if p.file_name().map(|n| n != "out.bin").unwrap_or(false) {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
     let res = nova_core::downloader::run_http_download(spec, CancelToken::new(), |_| {}).await.unwrap();
     // Content must match the NEW version (proves the stale parts were wiped).
     assert_content(&res.final_path, size, 2);

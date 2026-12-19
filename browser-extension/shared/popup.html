@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>NOVA Download Capture</title>
+    <style>
+      :root {
+        --bg: #0f1424;
+        --surface: #181f33;
+        --surface-2: #212a44;
+        --border: #2c3757;
+        --text: #eef1ff;
+        --text-2: #aab3d0;
+        --accent: #7c6cff;
+        --ok: #2ecc8f;
+        --bad: #ff5f6d;
+        --warn: #f5b942;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        width: 300px;
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.5 "Segoe UI", Tahoma, system-ui, sans-serif;
+      }
+      .wrap {
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .head {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .head img {
+        width: 32px;
+        height: 32px;
+        border-radius: 8px;
+      }
+      .head h1 {
+        font-size: 14px;
+        margin: 0;
+        font-weight: 700;
+      }
+      .head small {
+        color: var(--text-2);
+        font-size: 11px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .status {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-weight: 600;
+      }
+      .dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--bad);
+        box-shadow: 0 0 0 3px rgba(255, 95, 109, 0.15);
+        flex-shrink: 0;
+      }
+      .dot.on {
+        background: var(--ok);
+        box-shadow: 0 0 0 3px rgba(46, 204, 143, 0.18);
+      }
+      .dot.wait {
+        background: var(--warn);
+        box-shadow: 0 0 0 3px rgba(245, 185, 66, 0.18);
+      }
+      [dir="ltr"] .dot {
+        box-shadow: 0 0 0 3px rgba(255, 95, 109, 0.15);
+      }
+      .muted {
+        color: var(--text-2);
+        font-size: 11.5px;
+      }
+      .browser {
+        font-size: 11px;
+        color: var(--text-2);
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        padding: 1px 8px;
+      }
+      button {
+        appearance: none;
+        border: none;
+        border-radius: 8px;
+        padding: 9px 12px;
+        font: inherit;
+        font-weight: 700;
+        cursor: pointer;
+        color: #fff;
+        background: linear-gradient(135deg, #7c6cff, #3b82f6);
+        transition: transform 0.1s, opacity 0.15s;
+      }
+      button:active {
+        transform: scale(0.97);
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
+      ol {
+        margin: 0;
+        padding-inline-start: 18px;
+        color: var(--text-2);
+        font-size: 11.5px;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .hint {
+        font-size: 11.5px;
+        color: var(--text-2);
+      }
+      .hint.err {
+        color: var(--bad);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="head">
+        <img src="icons/icon48.png" alt="NOVA" />
+        <div>
+          <h1 id="title">NOVA Download Capture</h1>
+          <small id="subtitle">إضافة التقاط روابط التحميل</small>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <div class="status">
+            <span id="dot" class="dot"></span>
+            <span id="statusText">جارٍ الفحص…</span>
+          </div>
+          <span id="browserBadge" class="browser">—</span>
+        </div>
+        <div id="detail" class="muted"></div>
+        <button id="reconnect">إعادة فحص الاتصال</button>
+      </div>
+
+      <div class="card">
+        <strong id="howTitle">كيف يعمل؟</strong>
+        <ol id="howList">
+          <li>افتح تطبيق NOVA على جهازك.</li>
+          <li>اضغط على رابط أو زر تحميل في أي صفحة.</li>
+          <li>تظهر نافذة الالتقاط في NOVA لتأكيد التحميل.</li>
+          <li>إذا كان التطبيق مغلقًا، يكمل المتصفح التحميل بشكل طبيعي.</li>
+        </ol>
+      </div>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>

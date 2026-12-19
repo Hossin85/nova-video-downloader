@@ -2445,6 +2445,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-native-host"
+version = "1.0.1"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

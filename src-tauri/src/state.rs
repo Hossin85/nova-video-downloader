@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 use nova_core::database::{kv::KvStore, Db};
 use nova_core::settings::Settings;
 
+use crate::browser::BrowserService;
 use crate::downloader::manager::DownloadManager;
 use crate::paths::AppPaths;
 
@@ -14,6 +15,8 @@ pub struct AppState {
     pub settings: Arc<RwLock<Settings>>,
     pub paths: Arc<AppPaths>,
     pub manager: Arc<DownloadManager>,
+    /// Browser integration (native messaging bridge, extension/host setup).
+    pub browser: Arc<BrowserService>,
 }
 
 impl AppState {

@@ -16,6 +16,11 @@ pub struct AppPaths {
     /// Writable engines folder (`data_dir/engines`) — in-app engine updates
     /// land here and take priority over bundled binaries.
     pub engines_dir: PathBuf,
+    /// Power-loss-safe per-job resume checkpoints (`data_dir/resume`).
+    pub resume_dir: PathBuf,
+    /// Browser integration components: extensions, native host, manifests and
+    /// the loopback bridge descriptor (`data_dir/browser`).
+    pub browser_dir: PathBuf,
     pub db_path: PathBuf,
     /// `binaries/` next to the installed EXE (or inside resources) — read-only
     /// engines shipped with the installer.
@@ -33,6 +38,8 @@ pub fn resolve(app: &tauri::AppHandle) -> Result<AppPaths, String> {
     let temp_dir = data_dir.join("temp");
     let logs_dir = data_dir.join("logs");
     let engines_dir = data_dir.join("engines");
+    let resume_dir = data_dir.join("resume");
+    let browser_dir = data_dir.join("browser");
     let db_path = data_dir.join("nova.db");
 
     // Engines shipped with the installer.
@@ -54,7 +61,7 @@ pub fn resolve(app: &tauri::AppHandle) -> Result<AppPaths, String> {
         }
     }
 
-    for dir in [&data_dir, &temp_dir, &logs_dir, &engines_dir] {
+    for dir in [&data_dir, &temp_dir, &logs_dir, &engines_dir, &resume_dir, &browser_dir] {
         std::fs::create_dir_all(dir).map_err(|e| format!("create_dir_all {dir:?}: {e}"))?;
     }
 
@@ -63,6 +70,8 @@ pub fn resolve(app: &tauri::AppHandle) -> Result<AppPaths, String> {
         temp_dir,
         logs_dir,
         engines_dir,
+        resume_dir,
+        browser_dir,
         db_path,
         bundled_binaries,
     })

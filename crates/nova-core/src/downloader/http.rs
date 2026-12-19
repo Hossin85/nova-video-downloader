@@ -10,10 +10,15 @@
 //! * `<name>.part<i>`         — per-connection partial data (multi-connection)
 //! * `<name>.part.meta.json`  — validators + connection layout of the remote
 //!
-//! If the server reports a changed `ETag`/`Last-Modified` (or the stored meta
-//! mismatches, including a changed connection layout), the partial files are
-//! wiped and the download restarts from zero — a safe restart instead of a
-//! corrupted file.
+//! If the server reports a changed `ETag`/`Last-Modified`/size, or Range
+//! support disappeared, the engine **refuses to continue and keeps every
+//! partial file untouched**, returning [`NovaError::ResumeImpossible`] with a
+//! clear reason. Incompatible parts are never merged and nothing is deleted
+//! without an explicit user decision (Retry clears them).
+//!
+//! A power-loss-safe checkpoint (see [`super::checkpoint`]) is updated
+//! atomically while bytes are streaming, and the final file is assembled in a
+//! temporary sibling that is fsynced and renamed into place.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -26,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::cancel::CancelToken;
+use super::checkpoint::{write_checkpoint, DownloadCheckpoint};
 use super::rate_limit::RateLimiter;
 use crate::Result;
 
@@ -34,6 +40,8 @@ const USER_AGENT: &str = "NOVA-Video-Downloader/1.0";
 const MIN_FREE_SPACE: u64 = 32 * 1024 * 1024;
 /// Space-check interval (bytes of newly written data).
 const SPACE_CHECK_INTERVAL: u64 = 64 * 1024 * 1024;
+/// Flush partial data to stable storage at least this often (bytes).
+const SYNC_INTERVAL: u64 = 16 * 1024 * 1024;
 /// Multi-connection mode requires at least this many bytes per connection.
 const MIN_BYTES_PER_CONNECTION: u64 = 1024 * 1024;
 /// Maximum number of parallel connections (matches settings clamp).
@@ -44,6 +52,8 @@ const REPORT_INTERVAL: Duration = Duration::from_millis(200);
 const SPEED_WINDOW: Duration = Duration::from_millis(1500);
 /// Write buffer per connection.
 const WRITE_BUFFER: usize = 512 * 1024;
+/// Minimum interval between checkpoint file writes.
+const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// A direct-URL download job description.
 #[derive(Clone)]
@@ -57,6 +67,16 @@ pub struct HttpDownloadSpec {
     pub limiter: Arc<RateLimiter>,
     /// Total reconnect attempts per connection.
     pub retries: u32,
+    /// Optional request headers captured from the browser session
+    /// (`Referer`, `Cookie`, `User-Agent`, …). Only an allow-list of header
+    /// names is accepted and CR/LF injection is rejected.
+    pub headers: Vec<(String, String)>,
+    /// Job identifier (used for the checkpoint metadata).
+    pub job_id: Option<String>,
+    /// Original filename shown in the checkpoint / resume store.
+    pub filename: Option<String>,
+    /// Power-loss-safe checkpoint file (`resume/<job_id>.json`).
+    pub checkpoint_file: Option<PathBuf>,
 }
 
 /// Progress sample delivered through the callback (~5 Hz).
@@ -77,16 +97,16 @@ pub struct HttpDownloadResult {
     pub last_modified: Option<String>,
 }
 
-/// Validators persisted between runs.
+/// Validators persisted between runs (written atomically).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct PartMeta {
-    url: String,
-    etag: Option<String>,
-    last_modified: Option<String>,
-    total: Option<u64>,
+pub struct PartMeta {
+    pub url: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub total: Option<u64>,
     /// `n` = multi-connection with `n` ranges, `1` = single stream, `0` = legacy.
     #[serde(default)]
-    connections: u32,
+    pub connections: u32,
 }
 
 fn part_name(dest: &Path) -> String {
@@ -131,24 +151,118 @@ fn truncate_part(path: &Path, max_len: u64) -> u64 {
     len.min(max_len)
 }
 
-/// Run the download. Returns `NovaError::Cancelled` when the token fires —
-/// partial files are kept in that case so a later run can resume.
-pub async fn run_http_download<F>(
-    spec: HttpDownloadSpec,
-    token: CancelToken,
-    on_progress: F,
-) -> Result<HttpDownloadResult>
-where
-    F: FnMut(HttpProgress) + Send + 'static,
-{
+/// Read the persisted remote metadata (corrupt files are treated as absent).
+fn read_meta(dest: &Path) -> Option<PartMeta> {
+    std::fs::read_to_string(meta_path(dest))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+/// Bytes already present on disk according to the persisted layout. When no
+/// usable metadata exists we still inspect every known part file so orphaned
+/// partial data is detected (and never silently overwritten).
+fn existing_partial_bytes(dest: &Path, meta: Option<&PartMeta>) -> u64 {
+    if let Some(m) = meta {
+        if m.connections > 1 {
+            let n = (m.connections as usize).min(MAX_CONNECTIONS);
+            let chunk = m.total.map(|t| t.div_ceil(n as u64));
+            let mut sum = 0u64;
+            for i in 0..n {
+                let len = part_len(&part_path(dest, i));
+                sum += match chunk {
+                    Some(c) => len.min(c),
+                    None => len,
+                };
+            }
+            return sum;
+        }
+        if m.connections == 1 {
+            return part_len(&single_part_path(dest));
+        }
+    }
+    let single = part_len(&single_part_path(dest));
+    let mut multi = 0u64;
+    for i in 0..MAX_CONNECTIONS {
+        multi += part_len(&part_path(dest, i));
+    }
+    single.max(multi)
+}
+
+/// Resume directly from the start; cheap shortcut used by the manager.
+pub fn checkpoint_progress(dest: &Path) -> Option<(u64, Option<u64>)> {
+    let meta = read_meta(dest)?;
+    let bytes = existing_partial_bytes(dest, Some(&meta));
+    Some((bytes, meta.total))
+}
+
+/// Validate browser-supplied request headers before they are attached to the
+/// HTTP client. Only a conservative allow-list is accepted; values with CR,
+/// LF, NUL or control characters are rejected to prevent header injection.
+fn sanitize_headers(headers: &[(String, String)]) -> Result<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>> {
+    const ALLOWED: &[&str] = &[
+        "referer",
+        "cookie",
+        "authorization",
+        "origin",
+        "user-agent",
+        "accept",
+        "accept-language",
+        "cache-control",
+        "pragma",
+        "x-requested-with",
+    ];
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    for (name, value) in headers {
+        let lname = name.trim().to_ascii_lowercase();
+        if !ALLOWED.contains(&lname.as_str()) {
+            continue;
+        }
+        if value.len() > 16 * 1024 || value.chars().any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control()) {
+            return Err(crate::NovaError::Other(format!("unsafe value for header {lname}")));
+        }
+        total += value.len();
+        if total > 48 * 1024 {
+            return Err(crate::NovaError::Other("request headers are too large".into()));
+        }
+        let hn = reqwest::header::HeaderName::from_bytes(lname.as_bytes())
+            .map_err(|_| crate::NovaError::Other(format!("invalid header name: {lname}")))?;
+        let hv = reqwest::header::HeaderValue::from_str(value)
+            .map_err(|_| crate::NovaError::Other(format!("invalid header value for {lname}")))?;
+        out.push((hn, hv));
+    }
+    Ok(out)
+}
+
+fn build_client(spec: &HttpDownloadSpec) -> Result<reqwest::Client> {
+    let extra = sanitize_headers(&spec.headers)?;
     let mut default_headers = reqwest::header::HeaderMap::new();
     // Ask for raw bytes so byte offsets and Content-Length stay truthful.
     default_headers.insert(
         reqwest::header::ACCEPT_ENCODING,
         reqwest::header::HeaderValue::from_static("identity"),
     );
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
+    let mut user_agent = USER_AGENT.to_string();
+    for (name, value) in extra {
+        if name == reqwest::header::USER_AGENT {
+            if let Ok(s) = value.to_str() {
+                if !s.trim().is_empty() {
+                    user_agent = s.to_string();
+                }
+                continue;
+            }
+        }
+        if name == reqwest::header::ACCEPT_ENCODING
+            || name == reqwest::header::HOST
+            || name == reqwest::header::CONTENT_LENGTH
+            || name == reqwest::header::RANGE
+        {
+            continue;
+        }
+        default_headers.insert(name, value);
+    }
+    reqwest::Client::builder()
+        .user_agent(user_agent)
         .default_headers(default_headers)
         .connect_timeout(Duration::from_secs(20))
         // Fail a stalled body instead of hanging forever; a healthy retry then
@@ -161,7 +275,39 @@ where
         .tcp_nodelay(true)
         .pool_max_idle_per_host(MAX_CONNECTIONS)
         .build()
-        .map_err(|e| crate::NovaError::Http(e.to_string()))?;
+        .map_err(|e| crate::NovaError::Http(e.to_string()))
+}
+
+/// Context needed to persist progress checkpoints from the reporter task.
+#[derive(Clone)]
+struct CheckpointCtx {
+    path: PathBuf,
+    base: DownloadCheckpoint,
+}
+
+impl CheckpointCtx {
+    fn write(&self, downloaded: u64, total: Option<u64>, status: &str, connections: u32) {
+        let mut cp = self.base.clone();
+        cp.connections = connections;
+        cp.status = status.to_string();
+        cp.set_progress(downloaded, total);
+        if let Err(e) = write_checkpoint(&self.path, &cp) {
+            tracing::warn!("checkpoint write {}: {e}", self.path.display());
+        }
+    }
+}
+
+/// Run the download. Returns `NovaError::Cancelled` when the token fires —
+/// partial files are kept in that case so a later run can resume.
+pub async fn run_http_download<F>(
+    spec: HttpDownloadSpec,
+    token: CancelToken,
+    on_progress: F,
+) -> Result<HttpDownloadResult>
+where
+    F: FnMut(HttpProgress) + Send + 'static,
+{
+    let client = build_client(&spec)?;
 
     let dest = spec.dest_path.clone();
     if let Some(parent) = dest.parent() {
@@ -175,8 +321,16 @@ where
     // ── 1. probe: range support, size, validators ────────────────────────────
     let (range_ok, total, etag, last_modified) = probe(&client, &spec.url).await?;
 
+    let existing_meta = read_meta(&dest);
+    let existing_bytes = existing_partial_bytes(&dest, existing_meta.as_ref());
+
     // Empty resource: nothing to stream, just create the (empty) file.
     if total == Some(0) {
+        if existing_bytes > 0 {
+            return Err(crate::NovaError::ResumeImpossible(
+                "the remote file is now empty (0 bytes) but partial data exists from an earlier run; partial data was kept".into(),
+            ));
+        }
         wipe_parts(&dest);
         tokio::fs::write(&dest, b"").await?;
         return Ok(HttpDownloadResult {
@@ -187,61 +341,88 @@ where
         });
     }
 
-    let n_conns = (spec.connections as usize).clamp(1, MAX_CONNECTIONS);
-    let multi_ok = range_ok
+    let fresh_conns = (spec.connections as usize).clamp(1, MAX_CONNECTIONS);
+    let fresh_multi_ok = range_ok
         && total.is_some()
-        && n_conns > 1
-        && total.unwrap() >= n_conns as u64 * MIN_BYTES_PER_CONNECTION;
-    // The persisted layout must match, otherwise byte ranges would no longer
-    // line up with the part files and the assembled file would be corrupt.
-    let layout: u32 = if multi_ok { n_conns as u32 } else { 1 };
+        && fresh_conns > 1
+        && total.unwrap() >= fresh_conns as u64 * MIN_BYTES_PER_CONNECTION;
 
-    let existing_meta: Option<PartMeta> = std::fs::read_to_string(meta_path(&dest))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok());
+    // Decide the layout. A previous valid layout is always honoured so byte
+    // ranges keep lining up with the existing part files.
+    let mut n_conns = fresh_conns;
+    let mut multi_ok = fresh_multi_ok;
+    let mut resume_ok = false;
+    let mut initial = 0u64;
 
-    let mut resume_ok = existing_meta
-        .as_ref()
-        .map(|m| {
-            m.url == spec.url
-                && m.etag == etag
-                && m.last_modified == last_modified
-                && m.total == total
-                && m.connections == layout
-        })
-        .unwrap_or(false);
-
-    let mut initial = if resume_ok {
+    if existing_bytes > 0 {
+        let Some(meta) = existing_meta.as_ref() else {
+            // Never delete or overwrite unknown partial data automatically.
+            return Err(crate::NovaError::ResumeImpossible(
+                "partial data exists but its resume metadata is missing or corrupt; partial data was kept".into(),
+            ));
+        };
+        if meta.url != spec.url {
+            return Err(crate::NovaError::ResumeImpossible(
+                "the download URL changed since the previous session; partial data was kept".into(),
+            ));
+        }
+        if meta.etag != etag || meta.last_modified != last_modified || meta.total != total {
+            return Err(crate::NovaError::ResumeImpossible(
+                "the file on the server changed (ETag / Last-Modified / size mismatch); partial data was kept".into(),
+            ));
+        }
+        if meta.connections == 0 {
+            return Err(crate::NovaError::ResumeImpossible(
+                "legacy partial data uses an unknown connection layout; partial data was kept".into(),
+            ));
+        }
+        if !range_ok {
+            return Err(crate::NovaError::ResumeImpossible(
+                "the server no longer supports HTTP Range requests, so the existing partial data cannot be resumed safely; partial data was kept".into(),
+            ));
+        }
+        if meta.connections == 1 {
+            n_conns = 1;
+            multi_ok = false;
+        } else {
+            n_conns = (meta.connections as usize).clamp(2, MAX_CONNECTIONS);
+            multi_ok = true;
+            // A multi-connection layout needs a known total size.
+            if total.is_none() {
+                return Err(crate::NovaError::ResumeImpossible(
+                    "the server no longer reports the file size required to resume the multi-part layout; partial data was kept".into(),
+                ));
+            }
+        }
         if multi_ok {
             let t = total.unwrap();
             let chunk = t.div_ceil(n_conns as u64);
             let mut sum = 0u64;
             for i in 0..n_conns {
-                let start0 = (i as u64) * chunk;
-                let end0 = ((i as u64 + 1) * chunk).saturating_sub(1).min(t - 1);
-                if start0 > end0 {
+                let start0 = i as u64 * chunk;
+                if start0 >= t {
                     continue;
                 }
-                let seg_len = end0 - start0 + 1;
+                let seg_len = ((i as u64 + 1) * chunk).min(t) - start0;
                 sum += truncate_part(&part_path(&dest, i), seg_len).min(seg_len);
             }
-            sum
+            initial = sum;
         } else {
-            part_len(&single_part_path(&dest))
+            initial = part_len(&single_part_path(&dest));
         }
-    } else {
-        0
-    };
-    if let Some(t) = total {
-        if initial > t {
-            resume_ok = false;
-            initial = 0;
+        if total.is_some_and(|t| initial > t) {
+            return Err(crate::NovaError::ResumeImpossible(
+                "partial data is larger than the remote file; partial data was kept".into(),
+            ));
         }
+        resume_ok = true;
     }
 
+    let layout: u32 = if multi_ok { n_conns as u32 } else { 1 };
+
     if !resume_ok {
-        // Resource changed (or first run / layout changed): a safe restart,
-        // never a corrupt file.
+        // First run (no partial bytes at all): remove only stale metadata/empty
+        // part leftovers and start cleanly.
         wipe_parts(&dest);
         initial = 0;
         let meta = PartMeta {
@@ -251,7 +432,29 @@ where
             total,
             connections: layout,
         };
-        std::fs::write(meta_path(&dest), serde_json::to_string(&meta)?)?;
+        crate::utils::atomic_write(&meta_path(&dest), serde_json::to_string(&meta)?.as_bytes())?;
+    }
+
+    let checkpoint = spec.checkpoint_file.as_ref().map(|path| {
+        let fname = spec.filename.clone().unwrap_or_else(|| {
+            dest.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "download".into())
+        });
+        let mut base = DownloadCheckpoint::new(
+            spec.job_id.as_deref().unwrap_or("job"),
+            "native",
+            &spec.url,
+            &fname,
+            &dest.display().to_string(),
+        );
+        base.etag = etag.clone();
+        base.last_modified = last_modified.clone();
+        base.total_bytes = total;
+        CheckpointCtx { path: path.clone(), base }
+    });
+    if let Some(cp) = &checkpoint {
+        cp.write(initial, total, "downloading", layout);
     }
 
     // ── 2. run the engine, with a 5 Hz progress reporter ────────────────────
@@ -263,6 +466,8 @@ where
         token.clone(),
         stop_rx,
         on_progress,
+        checkpoint.clone(),
+        layout,
     ));
 
     let run_res = if multi_ok {
@@ -277,8 +482,11 @@ where
 
     let result_total = run_res?;
 
-    // ── 3. assemble the final file ───────────────────────────────────────────
-    assemble(&dest, multi_ok, result_total).await?;
+    // ── 3. assemble the final file atomically ───────────────────────────────
+    if let Some(cp) = &checkpoint {
+        cp.write(result_total, Some(result_total), "finalizing", layout);
+    }
+    assemble(&dest, multi_ok, n_conns, result_total).await?;
 
     tracing::info!(
         "native download complete: {} bytes → {}",
@@ -466,12 +674,14 @@ async fn stream_range(
 
     let mut stream = resp.bytes_stream();
     let mut since_space_check = 0u64;
+    let mut since_sync = 0u64;
     let mut stream_err: Option<crate::NovaError> = None;
 
     loop {
         tokio::select! {
             _ = token.cancelled() => {
                 writer.flush().await?;
+                let _ = writer.get_ref().sync_data().await;
                 return Err(crate::NovaError::Cancelled);
             }
             chunk = stream.next() => {
@@ -489,10 +699,18 @@ async fn stream_range(
                         }
                         counter.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                         since_space_check += bytes.len() as u64;
+                        since_sync += bytes.len() as u64;
                         if since_space_check >= SPACE_CHECK_INTERVAL {
                             since_space_check = 0;
                             writer.flush().await?;
                             check_space(part)?;
+                        }
+                        // Periodically flush to stable storage so a power loss
+                        // loses at most the last few seconds of transferred data.
+                        if since_sync >= SYNC_INTERVAL {
+                            since_sync = 0;
+                            writer.flush().await?;
+                            let _ = writer.get_ref().sync_data().await;
                         }
                     }
                 }
@@ -502,6 +720,7 @@ async fn stream_range(
     // Always flush buffered bytes so an error never loses counted progress
     // and the next resume starts from the exact file length.
     writer.flush().await?;
+    let _ = writer.get_ref().sync_data().await;
     if let Some(e) = stream_err {
         return Err(e);
     }
@@ -581,28 +800,31 @@ async fn run_single(
             continue;
         }
 
-        // Server ignored Range while we asked for a resume → restart safely.
-        let restart = resp.status() == reqwest::StatusCode::OK && have > 0;
-        if restart {
-            counter.fetch_sub(have.min(counter.load(Ordering::Relaxed)), Ordering::Relaxed);
-            std::fs::remove_file(&part).ok();
+        // Server ignored our Range request while partial data exists. Never
+        // overwrite/merge incompatible bytes: keep the partial file and explain.
+        if resp.status() == reqwest::StatusCode::OK && have > 0 {
+            return Err(crate::NovaError::ResumeImpossible(
+                "the server ignored the HTTP Range request and would restart from zero; partial data was kept".into(),
+            ));
         }
 
         let file = tokio::fs::OpenOptions::new()
             .write(true)
             .create(true)
-            .append(!restart && have > 0)
+            .append(have > 0)
             .open(&part)
             .await?;
         let mut writer = tokio::io::BufWriter::with_capacity(WRITE_BUFFER, file);
         let mut stream = resp.bytes_stream();
         let mut since_space_check = 0u64;
+        let mut since_sync = 0u64;
         let mut last_err: Option<crate::NovaError> = None;
 
         loop {
             tokio::select! {
                 _ = token.cancelled() => {
                     writer.flush().await?;
+                    let _ = writer.get_ref().sync_data().await;
                     return Err(crate::NovaError::Cancelled);
                 }
                 chunk = stream.next() => {
@@ -621,10 +843,16 @@ async fn run_single(
                             }
                             counter.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                             since_space_check += bytes.len() as u64;
+                            since_sync += bytes.len() as u64;
                             if since_space_check >= SPACE_CHECK_INTERVAL {
                                 since_space_check = 0;
                                 writer.flush().await?;
                                 check_space(&part)?;
+                            }
+                            if since_sync >= SYNC_INTERVAL {
+                                since_sync = 0;
+                                writer.flush().await?;
+                                let _ = writer.get_ref().sync_data().await;
                             }
                         }
                     }
@@ -634,6 +862,7 @@ async fn run_single(
         // Flush before inspecting the outcome so resume lengths and progress
         // counters always match what is actually on disk.
         writer.flush().await?;
+        let _ = writer.get_ref().sync_data().await;
 
         if last_err.is_none() {
             let done = part_len(&part);
@@ -662,15 +891,19 @@ async fn run_single(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn progress_reporter<F: FnMut(HttpProgress) + Send + 'static>(
     counter: Arc<AtomicU64>,
     total: Option<u64>,
     token: CancelToken,
     mut stop: tokio::sync::watch::Receiver<bool>,
     mut cb: F,
+    checkpoint: Option<CheckpointCtx>,
+    layout: u32,
 ) {
     let mut window: VecDeque<(Instant, u64)> = VecDeque::with_capacity(16);
     let mut smoothed = 0.0f64;
+    let mut last_cp = Instant::now();
     // Skip the immediate first tick (speed would be meaningless with dt=0)
     // and report 5 times per second afterwards.
     let start = tokio::time::Instant::now() + REPORT_INTERVAL;
@@ -681,15 +914,29 @@ async fn progress_reporter<F: FnMut(HttpProgress) + Send + 'static>(
             // Cancelled: the manager has already switched the job to paused /
             // cancelled and dropped its live sample, so stay silent.
             _ = token.cancelled() => {
+                if let Some(cp) = &checkpoint {
+                    cp.write(counter.load(Ordering::Relaxed), total, "paused", layout);
+                }
                 return;
             }
             // Engine finished (success or failure): publish the final counters.
             _ = stop.changed() => {
-                cb(sample(&counter, total, &mut window, &mut smoothed));
+                let s = sample(&counter, total, &mut window, &mut smoothed);
+                if let Some(cp) = &checkpoint {
+                    cp.write(s.downloaded, total, "downloading", layout);
+                }
+                cb(s);
                 return;
             }
             _ = tick.tick() => {
-                cb(sample(&counter, total, &mut window, &mut smoothed));
+                let s = sample(&counter, total, &mut window, &mut smoothed);
+                if let Some(cp) = &checkpoint {
+                    if last_cp.elapsed() >= CHECKPOINT_INTERVAL {
+                        last_cp = Instant::now();
+                        cp.write(s.downloaded, total, "downloading", layout);
+                    }
+                }
+                cb(s);
             }
         }
     }
@@ -755,16 +1002,19 @@ fn check_space(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Concatenate parts into the destination file and clean up.
-async fn assemble(dest: &Path, multi: bool, total: u64) -> Result<()> {
+/// Concatenate parts into a temporary sibling, fsync it, then atomically
+/// rename it over the destination. A power loss during assembly can therefore
+/// never leave a truncated file under the final name.
+async fn assemble(dest: &Path, multi: bool, n_conns: usize, total: u64) -> Result<()> {
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let mut out = tokio::fs::File::create(dest).await?;
+    let tmp = dest.with_file_name(format!("{}.nova-assembling", part_name(dest)));
+    let mut out = tokio::fs::File::create(&tmp).await?;
     let mut written = 0u64;
 
     let sources: Vec<PathBuf> = if multi {
-        (0..MAX_CONNECTIONS).map(|i| part_path(dest, i)).filter(|p| p.exists()).collect()
+        (0..n_conns.min(MAX_CONNECTIONS)).map(|i| part_path(dest, i)).filter(|p| p.exists()).collect()
     } else {
         vec![single_part_path(dest)]
     };
@@ -788,8 +1038,17 @@ async fn assemble(dest: &Path, multi: bool, total: u64) -> Result<()> {
     if written != total {
         tracing::error!("assemble mismatch: wrote {written}, expected {total}");
         // Keep partial files so a later resume can repair the data.
-        let _ = std::fs::remove_file(dest);
+        let _ = std::fs::remove_file(&tmp);
         return Err(crate::NovaError::Incomplete);
+    }
+
+    // Atomic replace of the final destination.
+    if std::fs::rename(&tmp, dest).is_err() {
+        let _ = std::fs::remove_file(dest);
+        if let Err(e) = std::fs::rename(&tmp, dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(crate::NovaError::Io(e));
+        }
     }
 
     let _ = std::fs::remove_file(meta_path(dest));

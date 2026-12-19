@@ -182,3 +182,99 @@ export interface CreateOptions {
 export function recordOf(view: DownloadView): DownloadRecord {
   return view as unknown as DownloadRecord;
 }
+
+// ── browser integration (native messaging + capture window) ────────────────
+
+export interface ExtensionPresence {
+  state: "installed" | "disabled" | "not_installed" | "unknown" | string;
+  version: string | null;
+  path: string | null;
+  profile: string | null;
+}
+
+export interface BrowserIntegrationStatus {
+  browser: string;
+  name: string;
+  installed: boolean;
+  exePath: string | null;
+  connected: boolean;
+  lastSeenSecs: number | null;
+  extension: ExtensionPresence;
+  connectedVersion: string | null;
+  bundledVersion: string | null;
+  componentsReady: boolean;
+  hostRegistered: boolean;
+  hostManifestPath: string | null;
+  extensionDir: string;
+  extensionId: string;
+  storeUrl: string | null;
+  issues: string[];
+}
+
+export interface BrowserSetupReport {
+  browser: string;
+  ok: boolean;
+  message: string | null;
+  fixed: string[];
+  remaining: string[];
+  status: BrowserIntegrationStatus;
+}
+
+export interface SetupAllResult {
+  mode: string;
+  reports: BrowserSetupReport[];
+  at: string;
+  allOk: boolean;
+}
+
+export interface BrowserUpdateItem {
+  browser: string;
+  bundledVersion: string | null;
+  installedVersion: string | null;
+  updateAvailable: boolean;
+  connected: boolean;
+  issues: string[];
+}
+
+export interface BrowserUpdateReport {
+  bundledVersion: string | null;
+  componentsUpdated: boolean;
+  items: BrowserUpdateItem[];
+}
+
+export interface BrowserOpenResult {
+  mode: "store" | "folder" | string;
+  url: string | null;
+  folder: string | null;
+}
+
+export interface CaptureRequest {
+  requestId: string;
+  url: string;
+  pageUrl: string;
+  title: string;
+  filename: string;
+  linkText: string;
+  referer: string;
+  source: string;
+  browser: string;
+  receivedAt: string;
+  hasSession: boolean;
+}
+
+export interface CaptureProbe {
+  size: number | null;
+  mime: string | null;
+  filename: string | null;
+  acceptsRanges: boolean;
+  finalUrl: string | null;
+  status: number | null;
+  error: string | null;
+}
+
+export interface BrowserCaptureResult {
+  requestId: string;
+  action: string;
+  download: DownloadView | null;
+  duplicate: boolean;
+}

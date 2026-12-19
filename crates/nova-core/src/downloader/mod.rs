@@ -3,6 +3,7 @@
 
 pub mod args;
 pub mod cancel;
+pub mod checkpoint;
 pub mod http;
 pub mod plan;
 pub mod rate_limit;

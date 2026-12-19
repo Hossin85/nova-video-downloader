@@ -1,10 +1,18 @@
 // Typed wrappers around Tauri invoke — one place that knows every command.
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  BrowserCaptureResult,
+  BrowserIntegrationStatus,
+  BrowserOpenResult,
+  BrowserSetupReport,
+  BrowserUpdateReport,
+  CaptureProbe,
+  CaptureRequest,
   CreateOptions,
   DownloadView,
   EngineInfo,
   Settings,
+  SetupAllResult,
   SystemInfo,
   VideoInfo,
 } from "./types";
@@ -55,6 +63,7 @@ export const api = {
   queuePauseAll: () => call<boolean>("queue_pause_all"),
   queueResumeAll: () => call<boolean>("queue_resume_all"),
   queueStartAll: () => call<boolean>("queue_start_all"),
+  queueResumePaused: () => call<number>("queue_resume_paused"),
   queueCancelAll: () => call<boolean>("queue_cancel_all"),
 
   getHistory: (opts?: { query?: string; status?: string; sort?: string; offset?: number; limit?: number }) =>
@@ -84,4 +93,36 @@ export const api = {
       url: string | null;
       error: string | null;
     }>("check_app_update"),
+
+  // ── browser integration ────────────────────────────────────────────────
+  browserStatus: () => call<BrowserIntegrationStatus[]>("browser_status"),
+  browserLastSetup: () => call<SetupAllResult | null>("browser_last_setup"),
+  browserCheckConnection: (browser: string) =>
+    call<BrowserIntegrationStatus>("browser_check_connection", { browser }),
+  browserSetup: (browser: string, mode: "install" | "repair" | "reinstall" = "install") =>
+    call<BrowserSetupReport>("browser_setup", { browser, mode }),
+  browserSetupAll: (mode: "install" | "repair" | "reinstall" = "repair") =>
+    call<SetupAllResult>("browser_setup_all", { mode }),
+  browserCheckUpdates: () => call<BrowserUpdateReport>("browser_check_updates"),
+  browserOpenFolder: (browser: string, which: "extension" | "host" | "manifest" = "extension") =>
+    call<string>("browser_open_folder", { browser, which }),
+  browserOpenStore: (browser: string) => call<BrowserOpenResult>("browser_open_store", { browser }),
+  browserCopyPath: (browser: string, which: "extension" | "host" | "manifest" = "extension") =>
+    call<string>("browser_copy_path", { browser, which }),
+  browserRemove: (browser: string) => call<BrowserSetupReport>("browser_remove", { browser }),
+  browserPendingCapture: () => call<CaptureRequest | null>("browser_pending_capture"),
+  browserProbeCapture: (requestId: string) =>
+    call<CaptureProbe>("browser_probe_capture", { requestId }),
+  browserCaptureDecide: (
+    requestId: string,
+    action: "app" | "cancel" | "browser",
+    saveDir?: string | null,
+    filename?: string | null,
+  ) =>
+    call<BrowserCaptureResult>("browser_capture_decide", {
+      requestId,
+      action,
+      saveDir: saveDir ?? null,
+      filename: filename ?? null,
+    }),
 };

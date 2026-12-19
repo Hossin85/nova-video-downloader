@@ -2,7 +2,7 @@
 //! persistence.
 
 use rusqlite::{params, Connection, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::utils;
 
@@ -170,6 +170,105 @@ fn map_row(row: &Row<'_>) -> rusqlite::Result<DownloadRecord> {
         updated_at: row.get("updated_at")?,
         completed_at: row.get("completed_at")?,
     })
+}
+
+/// Per-job request headers (from the browser session) used for authenticated
+/// downloads. Stored outside the main record so they are never exposed to the
+/// frontend or written into history exports, and deleted as soon as the job
+/// completes or is removed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DownloadAuth {
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+    pub cookie: Option<String>,
+    /// Additional allow-listed headers as `[name, value]` pairs (e.g. Origin).
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+}
+
+impl DownloadAuth {
+    pub fn is_empty(&self) -> bool {
+        self.referer.as_deref().unwrap_or("").is_empty()
+            && self.user_agent.as_deref().unwrap_or("").is_empty()
+            && self.cookie.as_deref().unwrap_or("").is_empty()
+            && self.headers.is_empty()
+    }
+
+    /// Flatten into the header list understood by the HTTP engine.
+    pub fn to_header_list(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (k, v) in &self.headers {
+            out.push((k.clone(), v.clone()));
+        }
+        if let Some(v) = self.referer.as_deref().filter(|v| !v.is_empty()) {
+            out.push(("Referer".into(), v.to_string()));
+        }
+        if let Some(v) = self.cookie.as_deref().filter(|v| !v.is_empty()) {
+            out.push(("Cookie".into(), v.to_string()));
+        }
+        if let Some(v) = self.user_agent.as_deref().filter(|v| !v.is_empty()) {
+            out.push(("User-Agent".into(), v.to_string()));
+        }
+        out
+    }
+}
+
+pub fn save_download_auth(conn: &Connection, id: &str, auth: &DownloadAuth) -> crate::Result<()> {
+    let headers = serde_json::to_string(&auth.headers)?;
+    conn.execute(
+        "INSERT INTO download_auth(download_id, referer, user_agent, cookie, headers_json, created_at) \
+         VALUES(?1,?2,?3,?4,?5,?6) \
+         ON CONFLICT(download_id) DO UPDATE SET referer=excluded.referer, user_agent=excluded.user_agent, \
+         cookie=excluded.cookie, headers_json=excluded.headers_json",
+        params![
+            id,
+            auth.referer,
+            auth.user_agent,
+            auth.cookie,
+            headers,
+            utils::now_iso()
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_download_auth(conn: &Connection, id: &str) -> crate::Result<Option<DownloadAuth>> {
+    let mut stmt = conn.prepare(
+        "SELECT referer, user_agent, cookie, headers_json FROM download_auth WHERE download_id=?1",
+    )?;
+    let mut rows = stmt.query([id])?;
+    match rows.next()? {
+        Some(row) => {
+            let headers_json: String = row.get(3)?;
+            let headers: Vec<(String, String)> = serde_json::from_str(&headers_json).unwrap_or_default();
+            Ok(Some(DownloadAuth {
+                referer: row.get(0)?,
+                user_agent: row.get(1)?,
+                cookie: row.get(2)?,
+                headers,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn delete_download_auth(conn: &Connection, id: &str) -> crate::Result<()> {
+    conn.execute("DELETE FROM download_auth WHERE download_id = ?1", [id])?;
+    Ok(())
+}
+
+/// Id of an unfinished job already downloading this exact URL (dedupe).
+pub fn find_active_by_download_url(conn: &Connection, url: &str) -> crate::Result<Option<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM downloads WHERE download_url = ?1 \
+         AND status IN ('queued','downloading','paused','merging','converting','conflict') \
+         ORDER BY created_at DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query([url])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(row.get(0)?)),
+        None => Ok(None),
+    }
 }
 
 /// Insert a new download record.

@@ -4,7 +4,8 @@
 #   2. download yt-dlp.exe / ffmpeg.exe into src-tauri\binaries (if missing)
 #   3. npm install
 #   4. frontend build (tsc + vite -> dist/)
-#   5. npx tauri build  -> release EXE + NSIS installer
+#   5. build the native messaging host -> src-tauri\binaries\nova-native-host.exe
+#   6. npx tauri build  -> release EXE + NSIS installer
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1              # full build
@@ -62,13 +63,33 @@ if (-not (Test-Path (Join-Path $root "node_modules"))) {
 }
 
 # ── 4. frontend build ────────────────────────────────────────────────────────
-Step "4/5 building the frontend (tsc + vite)"
+Step "4/6 building the frontend (tsc + vite)"
 npm run build
 if ($LASTEXITCODE -ne 0) { Fail "frontend build failed (tsc/vite) - fix the TypeScript errors listed above" }
 
-# ── 5. tauri build ───────────────────────────────────────────────────────────
+# ── 5. native messaging host ─────────────────────────────────────────────────
+Step "5/6 building the browser native messaging host (nova-native-host)"
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"   # cargo writes progress to stderr
+cargo build --release -p nova-native-host 2>&1 | ForEach-Object {
+    $line = "$_"
+    if ($line -match "error") { Write-Host $line -ForegroundColor Red }
+    elseif ($line -match "warning") { Write-Host $line -ForegroundColor DarkYellow }
+    else { Write-Host $line -ForegroundColor DarkGray }
+}
+$hostExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($hostExit -ne 0) { Fail "native messaging host build failed - see the compiler output above" }
+$hostBuilt = Join-Path $root "target\release\nova-native-host.exe"
+if (-not (Test-Path $hostBuilt)) { Fail "nova-native-host.exe was not produced at $hostBuilt" }
+$binDir = Join-Path $root "src-tauri\binaries"
+New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+Copy-Item -Force $hostBuilt (Join-Path $binDir "nova-native-host.exe")
+Write-Host "    copied nova-native-host.exe to src-tauri\binaries" -ForegroundColor DarkGray
+
+# ── 6. tauri build ───────────────────────────────────────────────────────────
 if ($Dev) {
-    Step "5/5 development check (cargo check of the Tauri layer)"
+    Step "6/6 development check (cargo check of the Tauri layer)"
     $ErrorActionPreference = "Continue"   # PS 5.1 turns native stderr into terminating errors otherwise
     npx tauri build --no-bundle 2>&1 | Select-Object -Last 15
     $ec = $LASTEXITCODE
@@ -79,7 +100,7 @@ if ($Dev) {
     exit 0
 }
 
-Step "5/5 building the release EXE + NSIS installer (this can take 5-20 minutes on the first run)"
+Step "6/6 building the release EXE + NSIS installer (this can take 5-20 minutes on the first run)"
 $ErrorActionPreference = "Continue"   # cargo writes progress to stderr; PS 5.1 would abort on it with "Stop"
 npx tauri build --bundles nsis 2>&1 | ForEach-Object {
     $line = "$_"

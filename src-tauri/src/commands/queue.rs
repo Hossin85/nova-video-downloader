@@ -33,6 +33,13 @@ pub async fn queue_resume_all(state: tauri::State<'_, AppState>) -> CmdResult<bo
     Ok(true)
 }
 
+/// Resume every paused download (including downloads restored after a
+/// power loss / crash).
+#[tauri::command]
+pub async fn queue_resume_paused(state: tauri::State<'_, AppState>) -> CmdResult<u32> {
+    Ok(state.manager.resume_all_paused() as u32)
+}
+
 #[tauri::command]
 pub async fn queue_cancel_all(state: tauri::State<'_, AppState>) -> CmdResult<bool> {
     state.manager.cancel_all();

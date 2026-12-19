@@ -137,6 +137,10 @@ async fn multi_connection_download_reports_real_progress() {
         connections: 4,
         limiter: Arc::new(RateLimiter::new(0)),
         retries: 2,
+        headers: Vec::new(),
+        job_id: None,
+        filename: None,
+        checkpoint_file: None,
     };
 
     let samples: Arc<Mutex<Vec<HttpProgress>>> = Arc::new(Mutex::new(Vec::new()));
@@ -196,6 +200,10 @@ async fn single_connection_reports_percent_from_bytes() {
         connections: 1,
         limiter: Arc::new(RateLimiter::new(0)),
         retries: 1,
+        headers: Vec::new(),
+        job_id: None,
+        filename: None,
+        checkpoint_file: None,
     };
 
     let last: Arc<Mutex<Option<HttpProgress>>> = Arc::new(Mutex::new(None));
@@ -228,6 +236,10 @@ async fn speed_limit_caps_real_throughput_and_reports_real_speed() {
         connections: 1,
         limiter: Arc::new(RateLimiter::new(limit_bps)),
         retries: 1,
+        headers: Vec::new(),
+        job_id: None,
+        filename: None,
+        checkpoint_file: None,
     };
 
     let peak = Arc::new(AtomicU64::new(0));

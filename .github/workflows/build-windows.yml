@@ -42,6 +42,16 @@ jobs:
 
       - run: npm ci
       - run: npm run build
+
+      # Native messaging host: bundled next to the app resources so the
+      # browser extensions can talk to the Rust download engine.
+      - name: Build native messaging host
+        shell: pwsh
+        run: |
+          cargo build --release -p nova-native-host
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
+          Copy-Item -Force target/release/nova-native-host.exe src-tauri/binaries/nova-native-host.exe
+
       - run: npx tauri build --bundles nsis
 
       - name: Checksums

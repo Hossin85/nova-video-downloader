@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nova-core", "src-tauri"]
+members = ["crates/nova-core", "crates/nova-native-host", "src-tauri"]
 
 [workspace.package]
 version = "1.0.1"

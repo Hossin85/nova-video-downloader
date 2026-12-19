@@ -77,6 +77,7 @@ function build() {
         <span class="chip chip-info dl-count" hidden></span>
         <button class="btn btn-mini" data-act="pause-queue">${icon("pause")}<span>${t("dl.pauseQueue")}</span></button>
         <button class="btn btn-mini" data-act="resume-queue">${icon("resume")}<span>${t("dl.resumeQueue")}</span></button>
+        <button class="btn btn-mini" data-act="resume-paused">${icon("play")}<span>${t("dl.resumePaused")}</span></button>
         <button class="btn btn-mini btn-danger-ghost" data-act="cancel-all">${icon("close")}<span>${t("dl.cancelAll")}</span></button>
       </div>
     </div>
@@ -102,6 +103,11 @@ function build() {
           await api.queueResumeAll();
           toast("success", t("dl.resumeQueue"));
           break;
+        case "resume-paused": {
+          const n = await api.queueResumePaused();
+          toast(n > 0 ? "success" : "info", n > 0 ? t("dl.resumePausedDone", { count: n }) : t("dl.resumePausedNone"));
+          break;
+        }
         case "start-all":
           await api.queueStartAll();
           break;

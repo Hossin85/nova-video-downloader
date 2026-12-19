@@ -1,0 +1,50 @@
+{
+  "manifest_version": 2,
+  "name": "NOVA Download Capture",
+  "short_name": "NOVA",
+  "version": "1.0.1",
+  "description": "Sends download links and in-page download buttons to NOVA Video Downloader with your browser session (cookies/referer).",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "nova-downloader@nova.app",
+      "strict_min_version": "115.0"
+    }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "cookies",
+    "downloads",
+    "storage",
+    "contextMenus",
+    "tabs",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["browser-target.js", "background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "browser_action": {
+    "default_title": "NOVA Video Downloader",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

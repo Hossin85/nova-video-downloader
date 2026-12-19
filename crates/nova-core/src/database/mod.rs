@@ -53,7 +53,10 @@ impl Db {
 }
 
 /// Current schema version tracked in `app_meta`.
-const SCHEMA_VERSION: i64 = 1;
+/// v2 (additive): `download_auth` stores per-job browser request headers
+/// (`Referer`, `User-Agent`, `Cookie`) needed for authenticated downloads and
+/// their resume. Existing tables/data are untouched by the migration.
+const SCHEMA_VERSION: i64 = 2;
 
 fn migrate(conn: &rusqlite::Connection) -> crate::Result<()> {
     conn.execute_batch(
@@ -109,6 +112,17 @@ fn migrate(conn: &rusqlite::Connection) -> crate::Result<()> {
         CREATE TABLE IF NOT EXISTS app_meta (
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );
+
+        -- v2 (additive): session headers captured from the browser for one
+        -- download. Rows are removed when the download completes or is removed.
+        CREATE TABLE IF NOT EXISTS download_auth (
+            download_id TEXT PRIMARY KEY,
+            referer     TEXT,
+            user_agent  TEXT,
+            cookie      TEXT,
+            headers_json TEXT NOT NULL DEFAULT '[]',
+            created_at  TEXT NOT NULL
         );
         "#,
     )?;

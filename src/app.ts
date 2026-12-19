@@ -16,6 +16,7 @@ import { renderHome, setClipboardSuggestion } from "./pages/home";
 import { renderDownloads, teardownDownloads, notifyStateChange } from "./pages/downloads";
 import { renderHistory } from "./pages/history";
 import { renderSettings, applyTheme, applyFontScale, applyAnimations, teardownSettings } from "./pages/settings";
+import { createCaptureController } from "./components/capture";
 
 type PageId = "home" | "downloads" | "history" | "settings";
 
@@ -120,6 +121,8 @@ async function init() {
     void mount(currentPage);
   });
 
+  const capture = createCaptureController();
+
   await connectEvents(
     (url) => {
       // Always remember the captured link so the home page shows the
@@ -135,7 +138,20 @@ async function init() {
         if (s.theme) applyTheme(s.theme);
       })();
     },
+    {
+      onCapture: (req) => capture.enqueue(req),
+      onCaptureResolved: (requestId) => capture.resolve(requestId, ""),
+    },
   );
+
+  // A capture request emitted before the listeners were ready (e.g. while
+  // the webview was still starting) is picked up here, so it is not lost.
+  try {
+    const pending = await api.browserPendingCapture();
+    if (pending) capture.enqueue(pending);
+  } catch {
+    /* bridge not ready — live events still work */
+  }
 
   // Seed the store so the downloads badge/nav reflects reality on launch.
   try {

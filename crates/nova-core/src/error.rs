@@ -31,6 +31,8 @@ pub enum NovaError {
     Cancelled,
     #[error("resume impossible: remote resource changed")]
     ResourceChanged,
+    #[error("resume impossible: {0}")]
+    ResumeImpossible(String),
     #[error("disk full: needed {needed} bytes, available {available} bytes")]
     DiskFull { needed: u64, available: u64 },
     #[error("filename became empty after sanitization: {0}")]
@@ -60,6 +62,7 @@ impl NovaError {
             NovaError::NotFound(_) => "not_found",
             NovaError::Cancelled => "cancelled",
             NovaError::ResourceChanged => "resource_changed",
+            NovaError::ResumeImpossible(_) => "resume_impossible",
             NovaError::DiskFull { .. } => "disk_full",
             NovaError::EmptyFilename(_) => "empty_filename",
             NovaError::UnsafePath(_) => "unsafe_path",

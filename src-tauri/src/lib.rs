@@ -4,6 +4,7 @@
 //! (see crates/nova-core). This crate wires the manager, engines, database
 //! and commands into the window runtime.
 
+pub mod browser;
 pub mod commands;
 pub mod downloader;
 pub mod logging;
@@ -60,12 +61,24 @@ pub fn run() {
                 paths.clone(),
             );
 
+            // Browser integration: loopback bridge + automatic first-run
+            // preparation of the native host, extension folders and manifests.
+            // A failure here must never prevent the app from starting.
+            // Component/registry problems are reported per browser in the UI;
+            // only a failure to bind the local bridge is fatal here.
+            let browser = browser::BrowserService::new(app_handle.clone(), paths.clone())
+                .map_err(|e| {
+                    tracing::error!("browser integration initialization failed: {e}");
+                    std::io::Error::new(std::io::ErrorKind::Other, e)
+                })?;
+
             app.manage(state::AppState {
                 db,
                 kv,
                 settings: settings.clone(),
                 paths: paths.clone(),
                 manager: manager.clone(),
+                browser,
             });
 
             // Window behavior
@@ -86,8 +99,17 @@ pub fn run() {
                 }
             }
 
-            // Resume interrupted downloads from the previous session.
-            manager.restore_on_startup();
+            // Resume interrupted downloads from the previous session. A
+            // missing session lock means the previous run ended abruptly
+            // (power loss, crash, kill): restore interrupted jobs as paused
+            // with their last checkpoint instead of silently restarting them.
+            let session_lock = paths.resume_dir.join("session.lock");
+            let unclean = !session_lock.exists();
+            if unclean {
+                tracing::warn!("previous session ended uncleanly — restoring paused downloads from checkpoints");
+            }
+            let _ = std::fs::write(&session_lock, format!("pid={} started={}\n", std::process::id(), nova_core::utils::now_iso()));
+            manager.restore_on_startup(unclean);
 
             // Clipboard URL watcher (suggests, never auto-starts).
             system::clipboard::spawn_clipboard_watcher(app_handle.clone());
@@ -107,6 +129,11 @@ pub fn run() {
                         state.manager.pause_all_for_shutdown();
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    // Mark the shutdown as clean only after the pause path had
+                    // time to flush the final checkpoints to disk.
+                    if let Some(state) = app.try_state::<state::AppState>() {
+                        state.manager.mark_graceful_shutdown();
+                    }
                     app.exit(0);
                 });
             }
@@ -126,6 +153,7 @@ pub fn run() {
             commands::queue::set_priority,
             commands::queue::queue_pause_all,
             commands::queue::queue_resume_all,
+            commands::queue::queue_resume_paused,
             commands::queue::queue_start_all,
             commands::queue::queue_cancel_all,
             commands::history::get_history,
@@ -142,6 +170,19 @@ pub fn run() {
             commands::system::open_file,
             commands::system::read_clipboard,
             commands::system::check_app_update,
+            commands::browser::browser_status,
+            commands::browser::browser_last_setup,
+            commands::browser::browser_check_connection,
+            commands::browser::browser_setup,
+            commands::browser::browser_setup_all,
+            commands::browser::browser_check_updates,
+            commands::browser::browser_open_folder,
+            commands::browser::browser_open_store,
+            commands::browser::browser_copy_path,
+            commands::browser::browser_remove,
+            commands::browser::browser_pending_capture,
+            commands::browser::browser_probe_capture,
+            commands::browser::browser_capture_decide,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NOVA Video Downloader");
